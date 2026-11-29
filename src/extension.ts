@@ -5,6 +5,7 @@ import { offerInstall } from './install';
 import { EnvironmentExplorer, EnvNode, rExpression } from './environment';
 import { Session, trackConsoleFocus } from './session';
 import { settingChange } from './consoleSettings';
+import { RIG_INSTALL_URL, RigVersion, rHomeOfFolder, rHomeOf, rigList, sameRHome } from './rig';
 
 /** Returned from `activate`; used by the integration tests. */
 export interface BetteRApi {
@@ -24,7 +25,7 @@ let active: Session | undefined;
 export function activate(context: vscode.ExtensionContext): BetteRApi {
     const output = vscode.window.createOutputChannel('betteR', { log: true });
     const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
-    status.command = 'betteR.openConsole';
+    status.command = 'betteR.selectRVersion';
     const explorer = new EnvironmentExplorer();
     context.subscriptions.push(output, status, explorer, trackConsoleFocus());
 
@@ -60,7 +61,13 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
                 active = session;
                 // Before the console opens, so the explorer gets ark's first variable list.
                 explorer.attach(session);
-                setStatus('$(terminal) R', `R session (ark) — ${session.connectionFile}`);
+                setStatus('$(terminal) R', `R session (ark) — ${session.connectionFile}\nClick to select the R version.`);
+                // The version is known a moment later (it asks R); the status keeps `R` till then.
+                void session.rVersion.then((version) => {
+                    if (version && active === session) {
+                        setStatus(`$(terminal) R ${version}`, `R ${version} (ark) — ${session.connectionFile}\nClick to select the R version.`);
+                    }
+                });
                 if (vscode.workspace.getConfiguration('betteR').get<boolean>('openConsoleOnStart')) {
                     session.openConsole(true);
                 }
@@ -117,6 +124,85 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
             return s && run(s, ...args);
         };
 
+    // Set while the picker applies a choice itself, so the setting-change prompt doesn't ask again.
+    let applyingVersion = false;
+
+    /** Saves `betteR.rVersion` (per workspace when a folder is open) and restarts R with it. */
+    const applyRVersion = async (value: string) => {
+        const config = vscode.workspace.getConfiguration('betteR');
+        const target = vscode.workspace.workspaceFolders?.length
+            ? vscode.ConfigurationTarget.Workspace
+            : vscode.ConfigurationTarget.Global;
+        applyingVersion = true;
+        try {
+            await config.update('rVersion', value, target);
+        } finally {
+            applyingVersion = false;
+        }
+        const hadConsole = active?.terminal !== undefined && active.terminal.exitStatus === undefined;
+        // A failed start was already shown.
+        const restarted = await restart().catch(() => undefined);
+        if (hadConsole) {
+            restarted?.openConsole();
+        }
+    };
+
+    const selectRVersion = async () => {
+        const versions: RigVersion[] | undefined = await rigList();
+        const inUse = active?.selection?.rHome;
+        const configured = vscode.workspace.getConfiguration('betteR').get<string>('rVersion') ?? '';
+        type Item = vscode.QuickPickItem & { action: 'rig' | 'browse' | 'install' | 'default'; value?: string };
+        const items: Item[] = [];
+        for (const v of versions ?? []) {
+            const home = rHomeOf(v);
+            const using = inUse !== undefined && home !== undefined && sameRHome(home, inUse);
+            items.push({
+                label: `${using ? '$(check) ' : ''}R ${v.version || v.name}`,
+                description: [v.name, v.default ? 'rig default' : '', using ? 'in use' : ''].filter(Boolean).join(', '),
+                detail: home ?? `${v.path} (R not found)`,
+                action: 'rig',
+                value: v.name,
+            });
+        }
+        if (configured) {
+            items.push({ label: '$(discard) Use the default R', description: 'clears betteR.rVersion', action: 'default' });
+        }
+        items.push({ label: '$(folder-opened) Browse for an R installation…', action: 'browse' });
+        if (!versions) {
+            items.push({ label: '$(link-external) Install rig to list R versions…', description: RIG_INSTALL_URL, action: 'install' });
+        }
+        const pick = await vscode.window.showQuickPick(items, {
+            title: 'betteR: Select R Version',
+            placeHolder: versions ? 'The R the session runs (from rig)' : 'rig was not found; browse for an R installation',
+        });
+        if (!pick) {
+            return;
+        }
+        if (pick.action === 'install') {
+            await vscode.env.openExternal(vscode.Uri.parse(RIG_INSTALL_URL));
+        } else if (pick.action === 'default') {
+            await applyRVersion('');
+        } else if (pick.action === 'rig' && pick.value) {
+            await applyRVersion(pick.value);
+        } else if (pick.action === 'browse') {
+            const folder = await vscode.window.showOpenDialog({
+                canSelectFolders: true,
+                canSelectFiles: false,
+                canSelectMany: false,
+                title: 'Select an R installation folder (R_HOME)',
+            });
+            if (!folder?.[0]) {
+                return;
+            }
+            const home = rHomeOfFolder(folder[0].fsPath);
+            if (!home) {
+                void vscode.window.showErrorMessage(`betteR: no R found in ${folder[0].fsPath} (expected bin/R or bin/R.exe inside it).`);
+                return;
+            }
+            await applyRVersion(folder[0].fsPath);
+        }
+    };
+
     context.subscriptions.push(
         vscode.commands.registerCommand('betteR.openConsole', withSession((s) => s.openConsole())),
         vscode.commands.registerCommand('betteR.showPlots', withSession((s) => s.plots.show())),
@@ -156,6 +242,7 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
         vscode.commands.registerCommand('betteR.restart', async () => {
             await restart().catch(() => undefined);
         }),
+        vscode.commands.registerCommand('betteR.selectRVersion', selectRVersion),
         vscode.commands.registerCommand('betteR.env.refresh', () => explorer.refresh()),
         vscode.commands.registerCommand('betteR.env.clear', () => explorer.clear()),
         vscode.commands.registerCommand('betteR.env.filter', () => explorer.promptFilter()),
@@ -240,7 +327,7 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
     context.subscriptions.push(
         vscode.workspace.onDidChangeConfiguration(async (e) => {
             const s = active;
-            if (!s?.isRunning) {
+            if (!s?.isRunning || applyingVersion) {
                 return;
             }
             const arkOverride = !!vscode.workspace.getConfiguration('betteR').get<string>('arkPath');
