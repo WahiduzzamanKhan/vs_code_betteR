@@ -50,12 +50,18 @@ function atLeast(v: Version, min: Version): boolean {
     return true;
 }
 
+/** The version in `better --version` output (`better 0.2.0`), or `undefined`. */
+function consoleVersion(versionOutput: string): string | undefined {
+    const version = /^better\s+(\S+)/m.exec(versionOutput.trim())?.[1];
+    return version && parseVersion(version) ? version : undefined;
+}
+
 /**
  * Why the console that printed `versionOutput` can't be used, or `undefined`
  * if it can, or if its version can't be read (an unknown build isn't refused).
  */
 export function consoleVersionProblem(versionOutput: string, consolePath: string): string | undefined {
-    const version = /^better\s+(\S+)/m.exec(versionOutput.trim())?.[1];
+    const version = consoleVersion(versionOutput);
     const parsed = version ? parseVersion(version) : undefined;
     const min = parseVersion(MIN_CONSOLE_VERSION)!;
     if (!parsed || atLeast(parsed, min)) {
@@ -110,20 +116,24 @@ export async function checkConsoleVersion(consolePath: string, log: (line: strin
     }
     let output = checked.get(key);
     if (output === undefined) {
-        output = await new Promise<string>((resolve) =>
+        const result = await new Promise<string | undefined>((resolve) =>
             cp.execFile(consolePath, ['--version'], { timeout: 10_000, windowsHide: true }, (err, stdout) => {
                 if (err) {
                     log(`Could not read the console's version (${consolePath} --version): ${err.message}`);
                 }
-                resolve(err ? '' : stdout);
+                resolve(err ? undefined : stdout);
             }),
         );
+        if (result === undefined) {
+            // A timeout (a first-run Gatekeeper scan) or an error isn't an
+            // answer: don't cache it, so the next start asks again.
+            return;
+        }
+        output = result;
         checked.set(key, output);
-        if (output) {
-            log(`Console: ${output.trim()} (${consolePath})`);
-            if (!parseVersion(output)) {
-                log('Unexpected `--version` output; not checking the console version.');
-            }
+        log(`Console: ${output.trim()} (${consolePath})`);
+        if (!consoleVersion(output)) {
+            log('Unexpected `--version` output; not checking the console version.');
         }
     }
     const problem = consoleVersionProblem(output, consolePath);
