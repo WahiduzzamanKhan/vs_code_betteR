@@ -1,7 +1,13 @@
 import * as net from 'net';
 import * as vscode from 'vscode';
 
-type DapMessage = { type: string; command?: string; event?: string; body?: any; [key: string]: unknown };
+/** The parts of a DAP message the bridge reads (@vscode/debugprotocol isn't a dependency). */
+type DapMessage = {
+    type: string;
+    command?: string;
+    event?: string;
+    body?: { threadId?: number; [key: string]: unknown };
+};
 
 /**
  * In-process debug adapter that forwards DAP between VS Code and ark's DAP
@@ -19,10 +25,13 @@ export class ArkDapBridge implements vscode.DebugAdapter {
     private configured = false;
     private announced = false;
 
-    constructor(port: number, private readonly isPaused: () => boolean) {
+    constructor(port: number, private readonly isPaused: () => boolean, private readonly log?: vscode.LogOutputChannel) {
         this.socket = net.connect(port, '127.0.0.1');
         this.socket.on('data', (data) => this.receive(data));
-        this.socket.on('error', () => this.socket.destroy());
+        this.socket.on('error', (err) => {
+            this.log?.error(`R debugger connection (port ${port}) failed: ${err.message}`);
+            this.socket.destroy();
+        });
         this.socket.on('close', () => this.emit({ type: 'event', event: 'terminated', body: {} }));
     }
 
@@ -45,9 +54,13 @@ export class ArkDapBridge implements vscode.DebugAdapter {
             if (this.buffer.length < start + length) {
                 return;
             }
-            const message = JSON.parse(this.buffer.subarray(start, start + length).toString('utf8')) as DapMessage;
+            const raw = this.buffer.subarray(start, start + length).toString('utf8');
             this.buffer = this.buffer.subarray(start + length);
-            this.forward(message);
+            try {
+                this.forward(JSON.parse(raw) as DapMessage);
+            } catch (err) {
+                this.log?.error(`Dropped a bad frame from the R debugger: ${err instanceof Error ? err.message : err}`);
+            }
         }
     }
 
