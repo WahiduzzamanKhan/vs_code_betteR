@@ -423,12 +423,20 @@ export class Session implements vscode.Disposable {
                 }
                 break;
             }
-            case 'help_topic_reply':
-                this.pendingHelp.get(msg.id as number)?.(msg.found as boolean);
+            case 'help_topic_reply': {
+                // Consoles before the `error` field just answer `found: false`.
+                const error = msg.error as { message?: string } | null | undefined;
+                if (error) {
+                    this.output.appendLine(`Help lookup failed: ${error.message ?? 'unknown error'}`);
+                }
+                this.pendingHelp.get(msg.id as number)?.(msg.found === true);
                 this.pendingHelp.delete(msg.id as number);
                 break;
+            }
+            // Only data explorers are forwarded; protocol-1 consoles still name
+            // the target, a later console may leave it out.
             case 'comm_open':
-                if (msg.target === 'positron.dataExplorer') {
+                if (msg.target === undefined || msg.target === 'positron.dataExplorer') {
                     const data = msg.data as { title?: string } | null;
                     this.dataExplorers.open(msg.comm_id as string, data?.title || 'Data');
                 }
@@ -436,7 +444,10 @@ export class Session implements vscode.Disposable {
             case 'comm_event':
                 this.dataExplorers.onEvent(msg.comm_id as string, msg.method as string);
                 break;
+            // Protocol-1 consoles send `comm_closed`; `comm_close` (the verb the
+            // extension uses, and plots use both ways) is accepted for a later one.
             case 'comm_closed':
+            case 'comm_close':
                 this.dataExplorers.onClosed(msg.comm_id as string);
                 break;
             case 'variables_event':
