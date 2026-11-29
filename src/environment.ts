@@ -36,10 +36,10 @@ export interface RVariable {
 export type EnvNode =
     /** An object in the environment, or a child of one; `path` is its access-key path. */
     | { type: 'var'; variable: RVariable; path: string[]; hidden: boolean }
-    /** An entry on the search path (`search()`). */
-    | { type: 'search'; name: string; version: string }
-    /** An object in a search path entry. */
-    | { type: 'object'; env: string; name: string }
+    /** An entry on the search path (`search()`); `pos` is its 1-based position, as names can repeat. */
+    | { type: 'search'; name: string; version: string; pos: number }
+    /** An object in the search path entry at position `pos`, named `env`. */
+    | { type: 'object'; env: string; pos: number; name: string }
     | { type: 'namespace'; name: string; version: string; attached: boolean }
     | { type: 'info'; label: string; value: string }
     | { type: 'more'; count: number };
@@ -86,7 +86,7 @@ export function rExpression(node: EnvNode): string | undefined {
     if (node.type === 'object') {
         return node.env.startsWith('package:')
             ? `${node.env.slice('package:'.length)}::${rName(node.name)}`
-            : `get(${rString(node.name)}, envir = as.environment(${rString(node.env)}))`;
+            : `get(${rString(node.name)}, envir = as.environment(${node.pos}))`;
     }
     return undefined;
 }
@@ -111,11 +111,22 @@ const HIDDEN_CODE = `local({
   e <- globalenv()
   n <- ls(e, all.names = TRUE, sorted = TRUE)
   lapply(n[startsWith(n, ".")], function(k) {
-    x <- get(k, envir = e)
-    v <- tryCatch(paste(trimws(utils::capture.output(utils::str(x, max.level = 0, give.attr = FALSE, give.head = FALSE, vec.len = 3))), collapse = " "), error = function(err) "")
-    list(name = k, type = class(x)[[1]], value = substr(v, 1, 200), children = (is.list(x) || is.environment(x) || isS4(x)) && length(x) > 0)
+    # One object that can't be read (a failing promise, a missing-argument
+    # symbol) must not fail the whole list, and an active binding runs code.
+    tryCatch({
+      if (bindingIsActive(k, e)) {
+        list(name = k, type = "active binding", value = "", children = FALSE)
+      } else {
+        x <- get(k, envir = e)
+        v <- tryCatch(paste(trimws(utils::capture.output(utils::str(x, max.level = 0, give.attr = FALSE, give.head = FALSE, vec.len = 3))), collapse = " "), error = function(err) "")
+        list(name = k, type = class(x)[[1]], value = substr(v, 1, 200), children = (is.list(x) || is.environment(x) || isS4(x)) && length(x) > 0)
+      }
+    }, error = function(err) list(name = k, type = "<error>", value = substr(conditionMessage(err), 1, 200), children = FALSE))
   })
 })`;
+
+/** The most children ark returns when it inspects an object. */
+const INSPECT_LIMIT = 1000;
 
 const KIND_ICONS: Record<string, string> = {
     boolean: 'symbol-boolean',
@@ -131,6 +142,8 @@ const KIND_ICONS: Record<string, string> = {
     lazy: 'clock',
     connection: 'plug',
 };
+
+const formatMemory = (n: number | undefined) => (n === undefined ? '' : formatBytes(n));
 
 function formatBytes(n: number): string {
     if (n < 1024) {
@@ -224,8 +237,20 @@ export class EnvironmentExplorer implements vscode.Disposable {
     private sessionListeners: vscode.Disposable[] = [];
     private stateTimer: NodeJS.Timeout | undefined;
     private stale = true;
-    private refreshing: Promise<void> | undefined;
-    /** Names removed with `delete` that ark hasn't reported gone yet. */
+    /**
+     * The state refresh in progress, and what was asked of it meanwhile. A new
+     * session replaces it, so a refresh left over from the old one can't block
+     * the new session's.
+     */
+    private refreshing: { session: Session; done: Promise<void> } | undefined;
+    private rerun = false;
+    private rerunAll = false;
+    private memoryRead: Promise<void> | undefined;
+    /**
+     * Names removed with `delete` that ark hasn't reported gone yet. `variables`
+     * keeps them, as ark's updates are diffs against its own list; they're only
+     * left out of what's shown.
+     */
     private readonly deleted = new Set<string>();
     readonly environment: Provider;
     readonly searchPath: Provider;
@@ -242,7 +267,12 @@ export class EnvironmentExplorer implements vscode.Disposable {
         );
         this.searchPath = new Provider(
             () =>
-                (this.state?.search ?? []).map((name, i) => ({ type: 'search', name, version: this.state!.searchVersions[i] ?? '' })),
+                (this.state?.search ?? []).map((name, i) => ({
+                    type: 'search',
+                    name,
+                    version: this.state!.searchVersions[i] ?? '',
+                    pos: i + 1,
+                })),
             (node) => this.searchChildren(node),
             (node) => this.treeItem(node),
         );
@@ -273,7 +303,14 @@ export class EnvironmentExplorer implements vscode.Disposable {
         for (const view of this.views) {
             this.disposables.push(
                 view,
-                view.onDidChangeVisibility(({ visible }) => visible && this.stale && this.scheduleStateRefresh(0)),
+                view.onDidChangeVisibility(({ visible }) => {
+                    if (visible && this.stale) {
+                        this.scheduleStateRefresh(0);
+                    }
+                    if (visible && view === this.views[3]) {
+                        void this.updateMemory();
+                    }
+                }),
             );
         }
         this.disposables.push(this.environment, this.searchPath, this.namespaces, this.info);
@@ -286,6 +323,10 @@ export class EnvironmentExplorer implements vscode.Disposable {
     attach(session: Session | undefined): void {
         this.sessionListeners.forEach((d) => d.dispose());
         this.session = session;
+        // A refresh that was waiting on the old session is of no use to the new one.
+        this.refreshing = undefined;
+        this.rerun = false;
+        this.rerunAll = false;
         this.variables = undefined;
         this.deleted.clear();
         this.hidden = [];
@@ -317,10 +358,12 @@ export class EnvironmentExplorer implements vscode.Disposable {
         if (fromArk) {
             this.deleted.clear();
         }
+        let changed = true;
         if (method === 'refresh') {
             this.variables = arr((params as { variables: RVariable[] }).variables);
         } else if (method === 'update') {
             const { assigned, removed } = params as { assigned: RVariable[]; removed: string[] };
+            changed = arr(assigned).length + arr(removed).length > 0;
             const byKey = new Map((this.variables ?? []).map((v) => [v.access_key, v]));
             for (const key of arr(removed)) {
                 byKey.delete(key);
@@ -332,11 +375,43 @@ export class EnvironmentExplorer implements vscode.Disposable {
         } else {
             return;
         }
-        if (this.deleted.size) {
-            this.variables = this.variables.filter((v) => !this.deleted.has(v.access_key));
-        }
         this.updateMessages();
         this.environment.refresh();
+        // The `.GlobalEnv` entry of the search path lists these objects too. Other
+        // entries only change with the search path itself, which refreshState sees.
+        if (changed) {
+            this.searchPath.refresh();
+        }
+    }
+
+    /**
+     * Stops hiding deleted names that R has bound again. Ark only reports a
+     * change when a binding's value is a different object, so re-creating an
+     * object with the same value (`x <- NULL`) sends nothing, and the name
+     * would stay hidden for good.
+     */
+    private async reconcileDeleted(session: Session): Promise<void> {
+        if (!this.deleted.size || this.browsing) {
+            return;
+        }
+        const names = [...this.deleted];
+        try {
+            const exist = arr(
+                await session.evaluate<boolean[] | boolean>(
+                    `vapply(c(${names.map(rString).join(', ')}), exists, NA, envir = globalenv(), inherits = FALSE, USE.NAMES = FALSE)`,
+                ),
+            );
+            if (session === this.session) {
+                names.forEach((name, i) => exist[i] && this.deleted.delete(name));
+            }
+        } catch {
+            // The names stay hidden until ark's next update or the next prompt.
+        }
+    }
+
+    /** The objects ark lists, without those just removed. */
+    private get listedVariables(): RVariable[] {
+        return (this.variables ?? []).filter((v) => !this.deleted.has(v.access_key));
     }
 
     private get anyVisible(): boolean {
@@ -354,44 +429,121 @@ export class EnvironmentExplorer implements vscode.Disposable {
         }, delay);
     }
 
-    async refreshState(): Promise<void> {
-        // One request at a time; a prompt during it schedules another.
-        if (this.refreshing) {
-            return this.refreshing;
-        }
+    /**
+     * Re-reads the state and redraws the views whose data changed, or all of
+     * them with `all`. One request at a time: asking during one makes it read
+     * again once it's done, and the returned promise covers that too.
+     */
+    refreshState(all = false): Promise<void> {
         const session = this.session;
         if (!session) {
-            return;
+            return Promise.resolve();
         }
-        this.stale = false;
-        this.refreshing = (async () => {
+        if (this.refreshing) {
+            this.rerun = true;
+            this.rerunAll ||= all;
+            return this.refreshing.done;
+        }
+        this.rerunAll = all;
+        const current = { session, done: Promise.resolve() };
+        this.refreshing = current;
+        current.done = (async () => {
             try {
-                const raw = await session.evaluate<Record<string, unknown>>(STATE_CODE);
-                const hidden =
-                    this.showHidden && !this.browsing ? arr(await session.evaluate<HiddenObject[] | HiddenObject>(HIDDEN_CODE)) : [];
-                if (session !== this.session) {
-                    return;
-                }
-                this.state = {
-                    search: arr(raw.search as string[]),
-                    searchVersions: arr(raw.search_versions as string[]),
-                    namespaces: arr(raw.namespaces as string[]),
-                    namespaceVersions: arr(raw.namespace_versions as string[]),
-                    rVersion: String(raw.r_version ?? ''),
-                    platform: String(raw.platform ?? ''),
-                    wd: String(raw.wd ?? ''),
-                };
-                this.hidden = hidden;
-                this.memory = session.kernel.pid ? await processMemory(session.kernel.pid) : undefined;
-                this.refreshAll();
-            } catch {
-                // R is busy or the console isn't connected yet; the next prompt retries.
-                this.stale = true;
+                do {
+                    this.rerun = false;
+                    const redrawAll = this.rerunAll;
+                    this.rerunAll = false;
+                    await this.readState(session, redrawAll);
+                } while (this.rerun && session === this.session);
             } finally {
-                this.refreshing = undefined;
+                if (this.refreshing === current) {
+                    this.refreshing = undefined;
+                }
             }
         })();
-        return this.refreshing;
+        return current.done;
+    }
+
+    private async readState(session: Session, redrawAll: boolean): Promise<void> {
+        this.stale = false;
+        try {
+            const raw = await session.evaluate<Record<string, unknown>>(STATE_CODE);
+            // Apart from the state: a hidden object R can't describe mustn't freeze the other views.
+            let hidden = this.hidden;
+            if (!this.showHidden || this.browsing) {
+                hidden = [];
+            } else {
+                try {
+                    hidden = arr(await session.evaluate<HiddenObject[] | HiddenObject>(HIDDEN_CODE));
+                } catch {
+                    this.stale = true;
+                }
+            }
+            if (session !== this.session) {
+                return;
+            }
+            const before = this.state;
+            const state: SessionState = {
+                search: arr(raw.search as string[]),
+                searchVersions: arr(raw.search_versions as string[]),
+                namespaces: arr(raw.namespaces as string[]),
+                namespaceVersions: arr(raw.namespace_versions as string[]),
+                rVersion: String(raw.r_version ?? ''),
+                platform: String(raw.platform ?? ''),
+                wd: String(raw.wd ?? ''),
+            };
+            const hiddenChanged = JSON.stringify(hidden) !== JSON.stringify(this.hidden);
+            this.state = state;
+            this.hidden = hidden;
+            const deletedBefore = this.deleted.size;
+            await this.reconcileDeleted(session);
+            if (session !== this.session) {
+                return;
+            }
+            // Each tree re-reads what it shows when redrawn (expanded entries run `ls()` or `inspect`),
+            // so only the ones whose data changed are.
+            const differs = (pick: (s: SessionState) => unknown) => !before || JSON.stringify(pick(before)) !== JSON.stringify(pick(state));
+            this.updateMessages();
+            if (redrawAll || hiddenChanged || this.deleted.size !== deletedBefore) {
+                this.environment.refresh();
+            }
+            if (redrawAll || differs((s) => [s.search, s.searchVersions])) {
+                this.searchPath.refresh();
+            }
+            if (redrawAll || differs((s) => [s.namespaces, s.namespaceVersions, s.search])) {
+                this.namespaces.refresh();
+            }
+            if (redrawAll || differs((s) => [s.rVersion, s.platform, s.wd, s.namespaces.length, s.search.filter((e) => e.startsWith('package:')).length])) {
+                this.info.refresh();
+            }
+            // Not awaited: reading it mustn't hold up the next refresh.
+            void this.updateMemory();
+        } catch {
+            // R is busy or the console isn't connected yet; the next prompt retries.
+            if (session === this.session) {
+                this.stale = true;
+            }
+        }
+    }
+
+    /** Reads the R process's memory, if the Session view shows it; one `ps` at a time. */
+    private updateMemory(): Promise<void> {
+        const session = this.session;
+        const pid = session?.kernel.pid;
+        if (!session || !pid || !this.views[3].visible) {
+            return Promise.resolve();
+        }
+        this.memoryRead ??= processMemory(pid)
+            .then((memory) => {
+                if (session === this.session && formatMemory(memory) !== formatMemory(this.memory)) {
+                    this.memory = memory;
+                    this.info.refresh();
+                }
+            })
+            .finally(() => {
+                this.memoryRead = undefined;
+            });
+        return this.memoryRead;
     }
 
     /** Re-reads everything, including the full variable list. */
@@ -408,7 +560,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
         } catch {
             // Shown as stale; the next prompt updates it.
         }
-        await this.refreshState();
+        await this.refreshState(true);
     }
 
     async setShowHidden(show: boolean): Promise<void> {
@@ -418,7 +570,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
             this.hidden = [];
             this.environment.refresh();
         }
-        await this.refreshState();
+        await this.refreshState(true);
     }
 
     setFilter(filter: string): void {
@@ -502,7 +654,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
     }
 
     private allEnvironmentRoots(): EnvNode[] {
-        const visible: EnvNode[] = (this.variables ?? []).map((variable) => ({
+        const visible: EnvNode[] = this.listedVariables.map((variable) => ({
             type: 'var',
             variable,
             path: [variable.access_key],
@@ -546,8 +698,10 @@ export class EnvironmentExplorer implements vscode.Disposable {
                 path: [...node.path, variable.access_key],
                 hidden: false,
             }));
-            if (reply.length > children.length) {
-                nodes.push({ type: 'more', count: reply.length - children.length });
+            // Ark's `length` is only the number of children it returned, so the object's own length says how many there are.
+            const total = Math.max(reply.length, node.variable.length);
+            if (children.length >= INSPECT_LIMIT && total > children.length) {
+                nodes.push({ type: 'more', count: total - children.length });
             }
             return nodes;
         } catch (err) {
@@ -561,9 +715,9 @@ export class EnvironmentExplorer implements vscode.Disposable {
         }
         try {
             const names = arr(
-                await this.session.evaluate<string[] | string>(`ls(as.environment(${rString(node.name)}), sorted = TRUE)`),
+                await this.session.evaluate<string[] | string>(`ls(as.environment(${node.pos}), sorted = TRUE)`),
             );
-            return names.map((name) => ({ type: 'object', env: node.name, name }));
+            return names.map((name) => ({ type: 'object', env: node.name, pos: node.pos, name }));
         } catch (err) {
             return [{ type: 'info', label: 'Could not list', value: (err as Error).message }];
         }
@@ -618,7 +772,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
             }
             case 'search': {
                 const item = new vscode.TreeItem(node.name, vscode.TreeItemCollapsibleState.Collapsed);
-                item.id = `search:${node.name}`;
+                item.id = `search:${node.pos}:${node.name}`;
                 item.description = node.version;
                 item.iconPath = new vscode.ThemeIcon(node.name.startsWith('package:') ? 'package' : 'symbol-namespace');
                 item.contextValue = 'rSearchEntry';
@@ -626,7 +780,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
             }
             case 'object': {
                 const item = new vscode.TreeItem(node.name);
-                item.id = `object:${node.env}:${node.name}`;
+                item.id = `object:${node.pos}:${node.env}:${node.name}`;
                 item.iconPath = new vscode.ThemeIcon('symbol-field');
                 item.tooltip = rExpression(node);
                 item.contextValue = 'rSearchObject';
@@ -658,7 +812,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
     private updateMessages(): void {
         const [env, search, ns, info] = this.views;
         const waiting = this.session ? 'Waiting for the R console…' : 'The R session is not running.';
-        const any = !!this.variables?.length || (this.showHidden && !this.browsing && this.hidden.length > 0);
+        const any = this.listedVariables.length > 0 || (this.showHidden && !this.browsing && this.hidden.length > 0);
         env.message =
             this.variables === undefined
                 ? waiting

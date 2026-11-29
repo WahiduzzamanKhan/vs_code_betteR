@@ -1,5 +1,4 @@
 import * as crypto from 'crypto';
-import * as fs from 'fs';
 import * as vscode from 'vscode';
 import { iframeCsp } from './htmlServer';
 
@@ -27,6 +26,15 @@ interface Viewport {
     width: number;
     height: number;
     ratio: number;
+}
+
+/** The format a save target asks for. Only PNG and SVG are produced, so any other extension gets `.png` appended. */
+export function plotTarget(target: vscode.Uri): { uri: vscode.Uri; format: 'png' | 'svg' } {
+    const name = target.path.toLowerCase();
+    if (name.endsWith('.svg')) {
+        return { uri: target, format: 'svg' };
+    }
+    return { uri: name.endsWith('.png') ? target : target.with({ path: `${target.path}.png` }), format: 'png' };
 }
 
 /**
@@ -85,7 +93,11 @@ export class PlotsPanel implements vscode.Disposable {
         const i = this.plots.findIndex((p) => p.commId === commId);
         if (i >= 0) {
             this.plots.splice(i, 1);
-            this.index = Math.min(this.index, this.plots.length - 1);
+            if (i < this.index) {
+                this.index--;
+            } else {
+                this.index = Math.min(this.index, this.plots.length - 1);
+            }
             void this.refresh();
         }
     }
@@ -243,11 +255,11 @@ export class PlotsPanel implements vscode.Disposable {
         if (!target) {
             return;
         }
-        const format = target.fsPath.toLowerCase().endsWith('.svg') ? 'svg' : 'png';
+        const { uri, format } = plotTarget(target);
         const size = this.viewport ?? { width: 800, height: 600, ratio: 1 };
         try {
             const image = await this.host.renderPlot(entry.commId, size, format === 'png' ? 2 : 1, format);
-            fs.writeFileSync(target.fsPath, Buffer.from(image.data, 'base64'));
+            await vscode.workspace.fs.writeFile(uri, Buffer.from(image.data, 'base64'));
         } catch (err) {
             void vscode.window.showErrorMessage(`Couldn't save the plot: ${err instanceof Error ? err.message : String(err)}`);
         }

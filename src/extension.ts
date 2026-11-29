@@ -140,7 +140,7 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
             'betteR.showViewer',
             withSession((s) => {
                 if (s.viewer.url) {
-                    s.viewer.show(s.viewer.url, s.viewer.title);
+                    s.viewer.reveal();
                 } else {
                     void vscode.window.showInformationMessage(
                         'Nothing to view yet. htmlwidgets and Shiny apps from R appear here.',

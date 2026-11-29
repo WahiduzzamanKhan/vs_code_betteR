@@ -2,6 +2,7 @@ import * as assert from 'assert';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import type { BetteRApi } from '../../extension';
+import { plotTarget } from '../../plots';
 import type { Session } from '../../session';
 
 const workspace = () => vscode.workspace.workspaceFolders![0].uri.fsPath;
@@ -17,6 +18,27 @@ async function waitFor<T>(what: string, probe: () => T | Promise<T>, ok: (v: T) 
         await new Promise((r) => setTimeout(r, 200));
     }
     assert.fail(`timed out waiting for ${what}; last value: ${JSON.stringify(last)?.slice(0, 300)}`);
+}
+
+/**
+ * Waits until R has run all code sent so far. The console runs code in order
+ * and passes on each run's plots before the next run's variables update, so
+ * no earlier plot can arrive after this.
+ */
+async function settled(session: Session): Promise<void> {
+    const name = `plots_settled_${Date.now()}`;
+    const done = new Promise<void>((resolve) => {
+        const sub = session.onVariablesEvent(({ method, params }) => {
+            const assigned = method === 'update' ? (params as { assigned?: { display_name: string }[] }).assigned : undefined;
+            if (assigned?.some((v) => v.display_name === name)) {
+                sub.dispose();
+                resolve();
+            }
+        });
+    });
+    session.execute(`${name} <- TRUE`);
+    await done;
+    session.execute(`rm(${name})`);
 }
 
 /** Pixel size of a base64 PNG, from its IHDR chunk. */
@@ -40,7 +62,10 @@ suite('betteR plots: R graphics in a VS Code pane, no httpgd', () => {
         const before = session.plots.plots.length;
         session.execute('plot(1:10, main = "betteR")');
         await waitFor('plot to arrive', () => session.plots.plots.length, (n) => n === before + 1);
-        assert.ok(session.plots.isVisible, 'R Plots pane is shown');
+        // The pane already exists, behind the R Viewer that the interactive
+        // suite opened in the same group. reveal() is asynchronous: `visible`
+        // turns true only once VS Code reports the new view state.
+        await waitFor('R Plots pane to be shown', () => session.plots.isVisible, (v) => v);
         assert.ok(
             vscode.window.tabGroups.all.some((g) => g.tabs.some((t) => t.label === 'R Plots')),
             'R Plots tab exists',
@@ -133,9 +158,11 @@ suite('betteR plots: R graphics in a VS Code pane, no httpgd', () => {
     });
 
     test('Clear removes every plot and frees them all', async () => {
+        const before = session.plots.plots.length;
         session.execute('plot(1:5)');
         session.execute('barplot(1:3)');
-        await waitFor('plots to clear', () => session.plots.plots.length, (n) => n >= 2);
+        // Both, or the second would arrive after the clear and count as new.
+        await waitFor('plots to clear', () => session.plots.plots.length, (n) => n === before + 2);
         const ids = session.plots.plots.map((p) => p.commId);
         session.plots.clear();
         assert.strictEqual(session.plots.plots.length, 0);
@@ -146,5 +173,28 @@ suite('betteR plots: R graphics in a VS Code pane, no httpgd', () => {
         // New plots still arrive after a clear.
         session.execute('plot(1:2)');
         await waitFor('plot after clear', () => session.plots.plots.length, (n) => n === 1);
+    });
+
+    test('removing an earlier plot keeps the same plot selected', async () => {
+        // A plot still on its way from an earlier test would land after the clear.
+        await settled(session);
+        session.plots.clear();
+        session.execute('plot(1:3)');
+        session.execute('plot(1:4)');
+        session.execute('plot(1:5)');
+        await waitFor('three plots', () => session.plots.plots.length, (n) => n === 3);
+        const [first, , third] = session.plots.plots.map((p) => p.commId);
+        assert.strictEqual(session.plots.index, 2);
+        session.plots.onClose(first);
+        assert.strictEqual(session.plots.plots.length, 2);
+        assert.strictEqual(session.plots.current!.commId, third, 'still showing the same plot');
+    });
+
+    test('save picks the format from the extension, defaulting to PNG', () => {
+        const at = (p: string) => plotTarget(vscode.Uri.file(p));
+        assert.deepStrictEqual([at('/x/a.svg').format, at('/x/a.svg').uri.path], ['svg', '/x/a.svg']);
+        assert.deepStrictEqual([at('/x/a.PNG').format, at('/x/a.PNG').uri.path], ['png', '/x/a.PNG']);
+        assert.deepStrictEqual([at('/x/a.jpg').format, at('/x/a.jpg').uri.path], ['png', '/x/a.jpg.png']);
+        assert.deepStrictEqual([at('/x/a').format, at('/x/a').uri.path], ['png', '/x/a.png']);
     });
 });
