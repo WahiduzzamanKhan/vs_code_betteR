@@ -89,4 +89,24 @@ suite('betteR help: R documentation in an R Help panel', () => {
         const unknown = await vscode.workspace.openTextDocument({ language: 'r', content: 'not_a_function_xyz(1)\n' });
         assert.strictEqual(await session.helpAt(unknown, new vscode.Position(0, 3)), undefined);
     });
+
+    test('F1 on whitespace says there is no symbol, not the whole file', async () => {
+        const doc = await vscode.workspace.openTextDocument({ language: 'r', content: 'x <- 1 + 2\n' });
+        const editor = await vscode.window.showTextDocument(doc);
+        editor.selection = new vscode.Selection(0, 2, 0, 2); // between the space and "<-"
+
+        const shown: string[] = [];
+        const info = vscode.window.showInformationMessage;
+        (vscode.window as { showInformationMessage: unknown }).showInformationMessage = async (message: string) => {
+            shown.push(message);
+            return undefined;
+        };
+        try {
+            await vscode.commands.executeCommand('betteR.helpAtCursor');
+            await waitFor('the no-symbol message', () => shown, (m) => m.length > 0);
+        } finally {
+            (vscode.window as { showInformationMessage: unknown }).showInformationMessage = info;
+        }
+        assert.deepStrictEqual(shown, ['No R symbol at the cursor.']);
+    });
 });

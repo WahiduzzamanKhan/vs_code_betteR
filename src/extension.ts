@@ -123,10 +123,15 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
                 if (!editor) {
                     return;
                 }
-                const word = editor.document.getText(editor.document.getWordRangeAtPosition(editor.selection.active, /[\w.:]+/));
+                // No word under the cursor (whitespace, an operator): getText(undefined) would be the whole file.
+                const range = editor.document.getWordRangeAtPosition(editor.selection.active, /[\w.:]+/);
+                if (!range) {
+                    void vscode.window.showInformationMessage('No R symbol at the cursor.');
+                    return;
+                }
                 const topic = await s.helpAt(editor.document, editor.selection.active);
                 if (!topic) {
-                    void vscode.window.showInformationMessage(`No R help found for '${word}'.`);
+                    void vscode.window.showInformationMessage(`No R help found for '${editor.document.getText(range)}'.`);
                 }
             }),
         ),
