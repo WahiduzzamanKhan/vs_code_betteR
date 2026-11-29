@@ -37,11 +37,11 @@ suite('R names and expressions (environment pane)', () => {
     });
 
     test('rExpression of a search-path object', () => {
-        assert.strictEqual(rExpression({ type: 'object', env: 'package:stats', name: 'sd' }), 'stats::sd');
-        assert.strictEqual(rExpression({ type: 'object', env: 'package:magrittr', name: '%>%' }), 'magrittr::`%>%`');
+        assert.strictEqual(rExpression({ type: 'object', env: 'package:stats', pos: 2, name: 'sd' }), 'stats::sd');
+        assert.strictEqual(rExpression({ type: 'object', env: 'package:magrittr', pos: 3, name: '%>%' }), 'magrittr::`%>%`');
         assert.strictEqual(
-            rExpression({ type: 'object', env: 'tools:rstudio', name: 'f' }),
-            'get("f", envir = as.environment("tools:rstudio"))',
+            rExpression({ type: 'object', env: 'tools:rstudio', pos: 4, name: 'f' }),
+            'get("f", envir = as.environment(4))',
         );
     });
 
