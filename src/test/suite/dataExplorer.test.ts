@@ -94,6 +94,21 @@ suite('betteR data explorer: data frames in an editor tab', () => {
         assert.deepStrictEqual((await panel.values(0, 0, 0, 0))[0], ['1']);
     });
 
+    test('global search matches numbers as they are displayed', async () => {
+        session.execute('de_round <- data.frame(x = c(2.6789, 10.1234), y = c("a", "b"))');
+        session.execute('View(de_round)');
+        const round = (await waitFor('a de_round tab', () => session.dataExplorers.byTitle('de_round'), (p) => !!p?.state))!;
+        try {
+            await round.setSearch('2.68');
+            assert.strictEqual(round.state!.table_shape.num_rows, 1, 'a cell shown as 2.68 matches "2.68"');
+            const sent = round.state!.row_filters.find((f) => f.filter_type === 'global_search');
+            assert.ok(sent, 'the global search is among the active filters');
+            assert.ok(round.state!.global_search_rows_scanned == null, 'a small table is scanned whole');
+        } finally {
+            round.dispose();
+        }
+    });
+
     test('selected cells copy as TSV or CSV', async () => {
         assert.strictEqual(await panel.export({ r0: 1, r1: 2, c0: 0, c1: 1 }, 'tsv'), 'id\tname\n2\titem2\n3\titem3');
         assert.strictEqual(await panel.export({ r0: 1, r1: 1, c0: 1, c1: 1 }, 'csv'), 'item2');
