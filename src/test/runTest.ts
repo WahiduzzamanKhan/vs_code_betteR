@@ -5,14 +5,15 @@ import * as path from 'path';
 import { runTests } from '@vscode/test-electron';
 
 /**
- * The R kernels a betteR window starts: `better --kernel` (or a separate
- * `ark`) with a connection file in a `better-vscode-*` temp directory. Paths
- * may use `/` or `\\`, end in `.exe` and be quoted (Windows command lines).
+ * The processes a betteR window starts: the kernel (`better --kernel` or a
+ * separate `ark`) and the console (`better`), each with a connection file in a
+ * `better-vscode-*` temp directory. Paths may use `/` or `\\`, end in `.exe`
+ * and be quoted (Windows command lines).
  */
-const KERNEL = /(?:^|[\\/"])(?:better(?:\.exe)?"?\s+--kernel|ark(?:\.exe)?"?)\s+--connection_file\s+(?:"[^"]*|[^"\s]*)better-vscode-/i;
+const BETTER_PROCESS = /(?:^|[\\/"])(?:better|ark)(?:\.exe)?"?\s.*better-vscode-/i;
 
-/** PIDs of running betteR kernels, with their command lines. */
-function kernels(): Map<number, string> {
+/** PIDs of running betteR kernels and consoles, with their command lines. */
+function betterProcesses(): Map<number, string> {
     let processes: { pid: number; command: string }[];
     if (process.platform === 'win32') {
         const json = cp.execFileSync(
@@ -31,7 +32,7 @@ function kernels(): Map<number, string> {
             .filter((m): m is RegExpMatchArray => m !== null)
             .map((m) => ({ pid: Number(m[1]), command: m[2] }));
     }
-    return new Map(processes.filter((p) => KERNEL.test(p.command)).map((p) => [p.pid, p.command]));
+    return new Map(processes.filter((p) => BETTER_PROCESS.test(p.command)).map((p) => [p.pid, p.command]));
 }
 
 /** R's per-session temp directories (`Rtmp*`), which R removes when it quits cleanly. */
@@ -110,6 +111,18 @@ function fileState(file: string): string {
     }
 }
 
+/** Processes not in `before` that are still running: VS Code is closing, so they get up to 5 s to exit. */
+async function orphanedProcesses(before: Map<number, string>): Promise<string[]> {
+    const deadline = Date.now() + 5000;
+    for (;;) {
+        const orphans = [...betterProcesses()].filter(([pid]) => !before.has(pid)).map(([pid, command]) => `${pid} ${command}`);
+        if (!orphans.length || Date.now() >= deadline) {
+            return orphans;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+    }
+}
+
 async function main(): Promise<void> {
     const repo = path.resolve(__dirname, '../../');
     // BETTER_TEST_EXTENSION: run the tests against another copy of the
@@ -122,8 +135,8 @@ async function main(): Promise<void> {
         : repo;
     const extensionTestsPath = path.resolve(__dirname, './suite/index');
 
-    // Kernels of betteR windows already open (e.g. the developer's own) aren't ours.
-    const before = kernels();
+    // Processes of betteR windows already open (e.g. the developer's own) aren't ours.
+    const before = betterProcesses();
     const rtmpBefore = rTempDirs();
 
     // Work on a copy so anything R writes can't touch the repo fixture.
@@ -135,7 +148,11 @@ async function main(): Promise<void> {
     const configHome = fs.mkdtempSync(path.join(os.tmpdir(), 'better-config-'));
     const realConfig = userConfigFile(repo);
     const realBefore = fileState(realConfig);
+    // Likewise the history: the tests type code into the console, and a history
+    // file of the user's would collect it.
+    const history = path.join(configHome, 'history.txt');
 
+    let failed = true;
     try {
         await runTests({
             // 'stable' by default; CI also runs the oldest supported VS Code
@@ -151,6 +168,7 @@ async function main(): Promise<void> {
                 // XDG_CONFIG_HOME (APPDATA on Windows), where it writes the template. A
                 // named file isn't created when missing.
                 BETTER_CONFIG: '',
+                BETTER_HISTORY: history,
                 XDG_CONFIG_HOME: configHome,
                 APPDATA: configHome,
             },
@@ -159,22 +177,30 @@ async function main(): Promise<void> {
         if (!legacyConsole && !fs.existsSync(path.join(configHome, 'better', 'config.toml'))) {
             throw new Error(`The console didn't use the test config in ${configHome}`);
         }
+        if (!fs.existsSync(history)) {
+            throw new Error(`The console didn't use the test history ${history}: its input went to the user's history`);
+        }
+        failed = false;
     } finally {
         fs.rmSync(workspace, { recursive: true, force: true });
         fs.rmSync(configHome, { recursive: true, force: true });
+        // Closing VS Code must not leave an R session or console behind, even
+        // when the tests failed. A failure is reported as it is, not replaced.
+        const orphans = await orphanedProcesses(before);
+        if (orphans.length) {
+            const message = `better or ark still running after VS Code exited:\n${orphans.join('\n')}`;
+            if (!failed) {
+                throw new Error(message);
+            }
+            console.error(message);
+        } else if (!failed) {
+            console.log('No orphaned better or ark processes.');
+        }
     }
 
     if (fileState(realConfig) !== realBefore) {
         throw new Error(`The tests changed the user's console config ${realConfig}`);
     }
-
-    // Closing VS Code must not leave an R session behind.
-    await new Promise((r) => setTimeout(r, 1000));
-    const orphans = [...kernels()].filter(([pid]) => !before.has(pid)).map(([pid, command]) => `${pid} ${command}`);
-    if (orphans.length) {
-        throw new Error(`ark still running after VS Code exited:\n${orphans.join('\n')}`);
-    }
-    console.log('No orphaned ark processes.');
 
     // R quitting cleanly removes its temp directory; a killed R leaves it behind.
     const leaked = [...rTempDirs()].filter((name) => !rtmpBefore.has(name));

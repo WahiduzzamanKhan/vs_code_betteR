@@ -175,7 +175,7 @@ jobs:
           echo "path=$RUNNER_TEMP/oldest-console/better" >> "$GITHUB_OUTPUT"
           # Consoles before --set (betteR#8) refuse any betteR.console.* setting, so
           # the settings suite is left out until MIN_CONSOLE_VERSION has one that has it.
-          tests='shutting R down|console opens in a terminal|Run Selection sends'
+          tests='shutting R down|the console opens on start|Run Selection sends'
           if "$RUNNER_TEMP/oldest-console/better" --help | grep -q -- '--set'; then
             tests="$tests|console settings from VS Code"
           fi

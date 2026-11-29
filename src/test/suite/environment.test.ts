@@ -1,29 +1,10 @@
 import * as assert from 'assert';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import type { BetteRApi } from '../../extension';
 import { matchesFilter, rExpression } from '../../environment';
 import type { EnvironmentExplorer, EnvNode } from '../../environment';
 import type { Session } from '../../session';
-
-const workspace = () => vscode.workspace.workspaceFolders![0].uri.fsPath;
-
-async function waitFor<T>(what: string, probe: () => T | Promise<T>, ok: (v: T) => boolean, ms = 30_000): Promise<T> {
-    const deadline = Date.now() + ms;
-    let last: T | undefined;
-    while (Date.now() < deadline) {
-        try {
-            last = await probe();
-            if (ok(last)) {
-                return last;
-            }
-        } catch {
-            // Not ready yet.
-        }
-        await new Promise((r) => setTimeout(r, 200));
-    }
-    assert.fail(`timed out waiting for ${what}; last value: ${JSON.stringify(last)?.slice(0, 500)}`);
-}
+import { extensionApi, waitFor, workspace } from './helpers';
 
 const varNamed = (nodes: EnvNode[], name: string) =>
     nodes.find((n) => n.type === 'var' && n.variable.display_name === name) as Extract<EnvNode, { type: 'var' }> | undefined;
@@ -36,7 +17,7 @@ suite('betteR environment explorer: the live session in the side bar', () => {
     suiteSetup(async () => {
         const doc = await vscode.workspace.openTextDocument(path.join(workspace(), 'analysis.R'));
         await vscode.window.showTextDocument(doc);
-        const api = await vscode.extensions.getExtension<BetteRApi>('better.better-vscode')!.activate();
+        const api = await extensionApi();
         session = await api.ready();
         explorer = api.environment;
     });
@@ -383,7 +364,7 @@ suite('betteR environment explorer: the live session in the side bar', () => {
 // Restarts R, so it runs after the other suites (see index.ts).
 suite('betteR environment explorer: after Restart R', () => {
     test('a refresh left over from the old session does not block the new one', async function () {
-        const api = await vscode.extensions.getExtension<BetteRApi>('better.better-vscode')!.activate();
+        const api = await extensionApi();
         const old = await api.ready();
         const explorer = api.environment;
         await explorer.refreshState();
