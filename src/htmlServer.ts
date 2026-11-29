@@ -63,7 +63,19 @@ export class HtmlServer implements vscode.Disposable {
         this.requests.push(url.pathname);
         const [, token, ...rest] = url.pathname.split('/');
         const root = this.roots.get(token);
-        const file = root && path.resolve(root, decodeURIComponent(rest.join('/')));
+        let relative: string;
+        try {
+            // A literal `%` (or an escaped NUL) in a request path is the client's mistake.
+            relative = decodeURIComponent(rest.join('/'));
+        } catch {
+            res.writeHead(400).end();
+            return;
+        }
+        if (relative.includes('\0')) {
+            res.writeHead(400).end();
+            return;
+        }
+        const file = root && path.resolve(root, relative);
         if (!root || !file || (file !== root && !file.startsWith(root + path.sep))) {
             res.writeHead(404).end();
             return;
@@ -86,22 +98,74 @@ export class HtmlServer implements vscode.Disposable {
     }
 }
 
-/** True for URLs served from this machine (Shiny, plumber, our own server). */
+/** True for http(s) URLs served from this machine (Shiny, plumber, our own server). */
 export function isLocalUrl(url: string): boolean {
     try {
-        const host = new URL(url).hostname;
-        return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+        const { protocol, hostname } = new URL(url);
+        // `URL.hostname` keeps the brackets of an IPv6 literal.
+        return (protocol === 'http:' || protocol === 'https:') && (hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]');
     } catch {
         return false;
     }
 }
 
-/** Builds a webview page whose main area is an iframe for local web content. */
-export function iframeCsp(nonce: string): string {
+/** What `iframeCsp` allows without being told: plain-http loopback servers on any port. */
+const LOCAL_FRAMES = ['http://127.0.0.1:*', 'http://localhost:*', 'http://[::1]:*'];
+
+/**
+ * The origins a panel's iframe may load beyond the loopback ones: what
+ * `asExternalUri` returned, e.g. an https tunnel on a browser-based remote.
+ */
+export class FrameOrigins {
+    private readonly origins = new Set<string>();
+
+    /** Allows the origin of `url`. True if it's new, so the panel's page must be rebuilt with the new policy. */
+    add(url: string): boolean {
+        let origin: string;
+        try {
+            const u = new URL(url);
+            if ((u.protocol !== 'http:' && u.protocol !== 'https:') || (u.protocol === 'http:' && isLocalUrl(url))) {
+                return false;
+            }
+            origin = u.origin;
+        } catch {
+            return false;
+        }
+        const size = this.origins.size;
+        this.origins.add(origin);
+        return this.origins.size > size;
+    }
+
+    /** The `frame-src` sources. */
+    sources(): string[] {
+        return [...LOCAL_FRAMES, ...this.origins];
+    }
+}
+
+/** The Content-Security-Policy of a webview page whose main area is an iframe for web content. */
+export function iframeCsp(nonce: string, frames: FrameOrigins = new FrameOrigins()): string {
     return (
         `default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; ` +
-        `frame-src http://127.0.0.1:* http://localhost:*;`
+        `frame-src ${frames.sources().join(' ')};`
     );
+}
+
+/**
+ * Swaps the origin of `url` for `external`, as `asExternalUri` returned it for
+ * that origin, and keeps the path, query and fragment exactly as they are.
+ * (Going through `Uri.parse(...).toString(true)` would decode `%25` and the
+ * like, which changes what the URL means.)
+ */
+export function withExternalOrigin(external: string, url: string): string {
+    const base = new URL(external);
+    const u = new URL(url);
+    return new URL(`${base.origin}${base.pathname.replace(/\/$/, '')}${u.pathname}${u.search}${u.hash}`).href;
+}
+
+/** A URL on a local server, as the webview (which may be on another machine) reaches it. */
+export async function externalUrl(url: string): Promise<string> {
+    const external = await vscode.env.asExternalUri(vscode.Uri.parse(new URL(url).origin));
+    return withExternalOrigin(external.toString(), url);
 }
 
 /** Tells the embedding panel which page is showing (for history and title). */
