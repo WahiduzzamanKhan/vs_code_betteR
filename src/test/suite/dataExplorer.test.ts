@@ -28,6 +28,24 @@ async function waitFor<T>(what: string, probe: () => T | Promise<T>, ok: (v: T) 
 /** NA as ark encodes it in data explorer values. */
 const NA = 1;
 
+/**
+ * Routes the data explorers' requests to R through `handler`, which may
+ * record, delay or fail them (`send` passes one on). Returns the undo.
+ */
+function interceptRpc(
+    session: Session,
+    handler: (commId: string, method: string, send: () => Promise<unknown>) => Promise<unknown>,
+): () => void {
+    const original = session.commRpc;
+    session.commRpc = ((comm, method, params, timeoutMs) => {
+        const send = () => original.call(session, comm, method, params, timeoutMs);
+        return typeof comm === 'object' ? handler(comm.id, method, send) : send();
+    }) as Session['commRpc'];
+    return () => {
+        session.commRpc = original;
+    };
+}
+
 suite('betteR data explorer: data frames in an editor tab', () => {
     let session: Session;
     let explorer: EnvironmentExplorer;
@@ -92,6 +110,120 @@ suite('betteR data explorer: data frames in an editor tab', () => {
         await panel.sort([]);
         assert.strictEqual(panel.state!.table_shape.num_rows, 250);
         assert.deepStrictEqual((await panel.values(0, 0, 0, 0))[0], ['1']);
+    });
+
+    test('quick successive filter changes build on each other', async () => {
+        await panel.addFilter({ column_index: 0, filter_type: 'compare', params: { op: '>', value: '100' } });
+        await panel.addFilter({ column_index: 0, filter_type: 'compare', params: { op: '<=', value: '200' } });
+        assert.strictEqual(panel.state!.table_shape.num_rows, 100);
+        const [a, b] = panel.columnFilters().map((f) => f.filter_id);
+
+        // Two ✕ clicks: the second while R still applies the first.
+        let second: Promise<void> | undefined;
+        let clicked = false;
+        const restore = interceptRpc(session, (_, method, send) => {
+            if (method === 'set_row_filters' && !clicked) {
+                clicked = true;
+                second = panel.removeFilter(b);
+            }
+            return send();
+        });
+        try {
+            await panel.removeFilter(a);
+            await second;
+        } finally {
+            restore();
+        }
+        assert.deepStrictEqual(panel.columnFilters(), [], 'both filters stay removed');
+        assert.deepStrictEqual(panel.state!.row_filters, []);
+        assert.strictEqual(panel.state!.table_shape.num_rows, 250);
+
+        // A search typed while a new filter is on its way keeps the filter.
+        await Promise.all([
+            panel.addFilter({ column_index: 0, filter_type: 'compare', params: { op: '<=', value: '20' } }),
+            panel.setSearch('item1'),
+        ]);
+        assert.strictEqual(panel.columnFilters().length, 1);
+        assert.strictEqual(panel.state!.row_filters.length, 2, 'the filter and the search');
+        // 1 and 10-19.
+        assert.strictEqual(panel.state!.table_shape.num_rows, 11);
+        await panel.setSearch('');
+        await panel.removeFilter(panel.columnFilters()[0].filter_id);
+        assert.strictEqual(panel.state!.table_shape.num_rows, 250);
+    });
+
+    test('a sort requested twice is sent once, and quick header clicks each count', async () => {
+        const keys = [{ column_index: 0, ascending: false }];
+        const sent: string[] = [];
+        let again: Promise<void> | undefined;
+        let clicked = false;
+        const restore = interceptRpc(session, (_, method, send) => {
+            sent.push(method);
+            if (method === 'set_sort_columns' && !clicked) {
+                clicked = true;
+                again = panel.sort(keys);
+            }
+            return send();
+        });
+        try {
+            await panel.sort(keys);
+            await again;
+        } finally {
+            restore();
+        }
+        assert.strictEqual(sent.filter((m) => m === 'set_sort_columns').length, 1, `sent ${sent.join(', ')}`);
+        assert.deepStrictEqual(panel.state!.sort_keys.map((k) => [k.column_index, k.ascending]), [[0, false]]);
+        await waitFor('grid to redraw sorted', () => panel.lastRender?.text, (t) => t === '250');
+
+        // Two clicks on the name header before R answers: ascending, then descending.
+        await Promise.all([panel.toggleSort(1, false), panel.toggleSort(1, false)]);
+        assert.deepStrictEqual(panel.state!.sort_keys.map((k) => [k.column_index, k.ascending]), [[1, false]]);
+        assert.deepStrictEqual((await panel.values(0, 0, 1, 1))[0], ['item99']);
+        await panel.sort([]);
+        assert.deepStrictEqual((await panel.values(0, 0, 0, 0))[0], ['1']);
+    });
+
+    test('a block or row labels that fail to load are fetched again', async () => {
+        const failed: string[] = [];
+        // Fails the first values and the first row labels the new tab asks for.
+        const restore = interceptRpc(session, (commId, method, send) => {
+            if (commId !== panel.commId && (method === 'get_data_values' || method === 'get_row_labels') && !failed.includes(method)) {
+                failed.push(method);
+                return Promise.reject(new Error('R did not answer (simulated)'));
+            }
+            return send();
+        });
+        let retry: DataExplorerPanel | undefined;
+        try {
+            session.execute('de_retry <- data.frame(v = 101:400, row.names = paste0("r", 1:300))');
+            session.execute('View(de_retry)');
+            retry = (await waitFor('a de_retry tab', () => session.dataExplorers.byTitle('de_retry'), (p) => !!p?.state))!;
+            await waitFor(
+                'the grid to draw the first block and its row labels',
+                () => retry!.lastRender,
+                (r) => !!r && r.text === '101' && r.label === 'r1',
+            );
+            assert.deepStrictEqual(failed.sort(), ['get_data_values', 'get_row_labels']);
+        } finally {
+            restore();
+            retry?.dispose();
+            session.execute('rm(de_retry)');
+        }
+    });
+
+    test('global search matches numbers as they are displayed', async () => {
+        session.execute('de_round <- data.frame(x = c(2.6789, 10.1234), y = c("a", "b"))');
+        session.execute('View(de_round)');
+        const round = (await waitFor('a de_round tab', () => session.dataExplorers.byTitle('de_round'), (p) => !!p?.state))!;
+        try {
+            await round.setSearch('2.68');
+            assert.strictEqual(round.state!.table_shape.num_rows, 1, 'a cell shown as 2.68 matches "2.68"');
+            const sent = round.state!.row_filters.find((f) => f.filter_type === 'global_search');
+            assert.ok(sent, 'the global search is among the active filters');
+            assert.ok(round.state!.global_search_rows_scanned == null, 'a small table is scanned whole');
+        } finally {
+            round.dispose();
+        }
     });
 
     test('selected cells copy as TSV or CSV', async () => {

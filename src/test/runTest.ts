@@ -85,6 +85,9 @@ async function main(): Promise<void> {
 
     try {
         await runTests({
+            // 'stable' by default; CI also runs the oldest supported VS Code
+            // (engines.vscode in package.json), e.g. VSCODE_TEST_VERSION=1.106.0.
+            version: process.env.VSCODE_TEST_VERSION || undefined,
             extensionDevelopmentPath,
             extensionTestsPath,
             // Other R extensions (e.g. REditorSupport) would register competing language servers.
