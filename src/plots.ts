@@ -1,7 +1,7 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as vscode from 'vscode';
-import { iframeCsp } from './htmlServer';
+import { FrameOrigins, iframeCsp } from './htmlServer';
 
 export interface PlotImage {
     data: string;
@@ -38,6 +38,7 @@ export class PlotsPanel implements vscode.Disposable {
     readonly plots: PlotEntry[] = [];
     index = -1;
     private panel: vscode.WebviewPanel | undefined;
+    private readonly frames = new FrameOrigins();
     private viewport: Viewport | undefined;
     private renderSeq = 0;
     private htmlSeq = 0;
@@ -62,6 +63,10 @@ export class PlotsPanel implements vscode.Disposable {
     /** An interactive plot: a live page rather than an image. */
     onHtml(url: string, title: string): void {
         this.plots.push({ commId: `html-${++this.htmlSeq}`, html: { url, title } });
+        if (this.frames.add(url) && this.panel) {
+            // The page reloads under the new policy and reports ready again.
+            this.panel.webview.html = this.html();
+        }
         this.index = this.plots.length - 1;
         this.show();
         this.post();
@@ -257,7 +262,7 @@ export class PlotsPanel implements vscode.Disposable {
         const nonce = crypto.randomBytes(16).toString('base64');
         return `<!DOCTYPE html>
 <html><head><meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="${iframeCsp(nonce)}">
+<meta http-equiv="Content-Security-Policy" content="${iframeCsp(nonce, this.frames)}">
 <style>
   html, body { height: 100%; margin: 0; overflow: hidden; color: var(--vscode-foreground); font-family: var(--vscode-font-family); }
   body { display: flex; flex-direction: column; }

@@ -1,6 +1,6 @@
 import * as crypto from 'crypto';
 import * as vscode from 'vscode';
-import { iframeCsp } from './htmlServer';
+import { FrameOrigins, iframeCsp } from './htmlServer';
 
 /**
  * The "R Viewer" panel: live web content from the session, e.g. DT tables and
@@ -11,6 +11,7 @@ export class ViewerPanel implements vscode.Disposable {
     url: string | undefined;
     title = 'R Viewer';
     private panel: vscode.WebviewPanel | undefined;
+    private readonly frames = new FrameOrigins();
 
     get isVisible(): boolean {
         return !!this.panel?.visible;
@@ -19,6 +20,11 @@ export class ViewerPanel implements vscode.Disposable {
     show(url: string, title: string): void {
         this.url = url;
         this.title = title || 'R Viewer';
+        const rebuild = this.frames.add(url);
+        if (this.panel && rebuild) {
+            // The page reloads under the new policy and reports ready again.
+            this.panel.webview.html = this.html();
+        }
         if (!this.panel) {
             this.panel = vscode.window.createWebviewPanel(
                 'betteR.viewer',
@@ -49,7 +55,7 @@ export class ViewerPanel implements vscode.Disposable {
         const nonce = crypto.randomBytes(16).toString('base64');
         return `<!DOCTYPE html>
 <html><head><meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="${iframeCsp(nonce)}">
+<meta http-equiv="Content-Security-Policy" content="${iframeCsp(nonce, this.frames)}">
 <style>
   html, body { height: 100%; margin: 0; overflow: hidden; color: var(--vscode-foreground); font-family: var(--vscode-font-family); }
   body { display: flex; flex-direction: column; }
