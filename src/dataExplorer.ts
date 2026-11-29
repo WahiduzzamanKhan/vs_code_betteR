@@ -44,6 +44,8 @@ interface BackendState {
     has_row_labels: boolean;
     row_filters: RowFilter[];
     sort_keys: SortKey[];
+    /** Set when the global search was limited by `max_cells`: how many leading rows it scanned. */
+    global_search_rows_scanned?: number | null;
 }
 
 /** A formatted value, or one of ark's special value codes (NA, NaN, ...). */
@@ -71,6 +73,9 @@ const FORMAT_OPTIONS = {
     max_value_length: 1000,
     thousands_sep: null,
 };
+
+/** Most cells one global search scans; on a bigger table ark scans the leading rows only and reports how many. */
+const GLOBAL_SEARCH_MAX_CELLS = 5_000_000;
 
 const GLOBAL_SEARCH_ID = 'betteR-global-search';
 
@@ -138,6 +143,8 @@ export class DataExplorerPanel {
     /** What the grid last drew (for tests): top-left cell and number of cells. */
     lastRender: { row: number; col: number; text: string; cells: number; filterForm: boolean } | undefined;
     private disposed = false;
+    /** The schema is posted to the webview once per load, not with every state change. */
+    private schemaDirty = true;
 
     constructor(
         private readonly host: DataExplorerHost,
@@ -176,6 +183,7 @@ export class DataExplorerPanel {
                 column_indices: Array.from({ length: n }, (_, i) => i),
             });
             this.schema = schema.columns ?? [];
+            this.schemaDirty = true;
             this.setState(state);
         } catch (err) {
             this.post({ type: 'error', message: (err as Error).message });
@@ -194,6 +202,10 @@ export class DataExplorerPanel {
     private setState(state: BackendState): void {
         this.state = state;
         this.gen++;
+        const schema = this.schemaDirty
+            ? this.schema.map((c) => ({ name: c.column_name, type: c.type_name, display: c.type_display }))
+            : undefined;
+        this.schemaDirty = false;
         this.post({
             type: 'state',
             gen: this.gen,
@@ -202,10 +214,11 @@ export class DataExplorerPanel {
             numCols: state.table_shape.num_columns,
             unfilteredRows: state.table_unfiltered_shape.num_rows,
             hasRowLabels: state.has_row_labels,
-            schema: this.schema.map((c) => ({ name: c.column_name, type: c.type_name, display: c.type_display })),
+            schema,
             sortKeys: state.sort_keys ?? [],
             rowFilters: this.columnFilters(),
             search: this.search,
+            searchRowsScanned: this.search ? state.global_search_rows_scanned : undefined,
             closed: this.closed,
         });
     }
@@ -264,7 +277,12 @@ export class DataExplorerPanel {
     private async setFilters(filters: RowFilter[]): Promise<void> {
         const all = [...filters];
         if (this.search) {
-            all.push({ filter_id: GLOBAL_SEARCH_ID, filter_type: 'global_search', condition: 'and', params: { term: this.search } });
+            all.push({ filter_id: GLOBAL_SEARCH_ID, filter_type: 'global_search', condition: 'and', params: {
+                    term: this.search,
+                    format_options: FORMAT_OPTIONS,
+                    max_cells: GLOBAL_SEARCH_MAX_CELLS,
+                },
+            });
         }
         await this.rpc('set_row_filters', { filters: all });
         await this.refresh();
@@ -557,7 +575,8 @@ function html(): string {
   const opsFor = (display) =>
     display === 'boolean' ? ['is_true', 'is_false', 'is_null', 'not_null']
     : NUMERIC.has(display) || ['date', 'datetime', 'time'].includes(display) ? [...COMPARE_OPS, 'between', 'not_between', 'is_null', 'not_null']
-    : [...SEARCH_OPS, '=', '!=', 'is_empty', 'not_empty', 'is_null', 'not_null'];
+    : display === 'string' ? [...SEARCH_OPS, '=', '!=', 'is_empty', 'not_empty', 'is_null', 'not_null']
+    : ['=', '!=', 'is_null', 'not_null'];
   const arity = (op) => (op === 'between' || op === 'not_between' ? 2 : COMPARE_OPS.includes(op) || SEARCH_OPS.includes(op) ? 1 : 0);
   const esc = (s) => String(s).replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[ch]);
 
@@ -567,11 +586,15 @@ function html(): string {
   let anchor = null, focus = null, selKind = 'cells';
   let lastReport = '';
   const measure = document.createElement('canvas').getContext('2d');
+  let probeFont = '';
   const textWidth = (s, bold) => {
-    const font = getComputedStyle($('probe')).font;
+    const font = probeFont || (probeFont = getComputedStyle($('probe')).font);
     measure.font = bold ? 'bold ' + font : font;
     return measure.measureText(s).width;
   };
+
+  // The probe's font follows the theme; measure it again after a change.
+  new MutationObserver(() => { probeFont = ''; }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
 
   function layout() {
     const h = rowHeight(parseFloat(getComputedStyle($('probe')).fontSize));
@@ -761,7 +784,8 @@ function html(): string {
   }
 
   function setState(next) {
-    const sameSchema = st && st.schema.length === next.schema.length && st.schema.every((c, i) => c.name === next.schema[i].name);
+    const sameSchema = !!st && (!next.schema || (st.schema.length === next.schema.length && st.schema.every((c, i) => c.name === next.schema[i].name)));
+    if (!next.schema) next.schema = st ? st.schema : [];
     if (!st || next.gen !== st.gen) { cache = new Map(); labels = new Map(); }
     st = next;
     if (!sameSchema) {
@@ -772,7 +796,8 @@ function html(): string {
     labelW = st.hasRowLabels ? Math.max(labelW, 50) : Math.ceil(textWidth(String(st.numRows)) + 14);
     if (focus && (focus.r >= st.numRows || focus.c >= st.numCols)) anchor = focus = null;
     const filtered = st.numRows !== st.unfilteredRows;
-    $('shape').textContent = st.numRows.toLocaleString() + (filtered ? ' of ' + st.unfilteredRows.toLocaleString() : '') + ' rows × ' + st.numCols.toLocaleString() + ' columns';
+    $('shape').textContent = st.numRows.toLocaleString() + (filtered ? ' of ' + st.unfilteredRows.toLocaleString() : '') + ' rows × ' + st.numCols.toLocaleString() + ' columns' +
+      (st.searchRowsScanned != null ? ' (search covers the first ' + st.searchRowsScanned.toLocaleString() + ' rows)' : '');
     $('clearSort').disabled = !st.sortKeys.length;
     if (document.activeElement !== $('search')) $('search').value = st.search;
     renderFilters();
@@ -842,7 +867,10 @@ function html(): string {
     closePopover();
   };
   $('popover').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') $('fApply').click();
+    if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) {
+      e.preventDefault();
+      $('fApply').click();
+    }
     if (e.key === 'Escape') closePopover();
   });
   $('addFilter').onclick = (e) => {
