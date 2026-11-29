@@ -76,6 +76,8 @@ html, body { -webkit-user-select: text; user-select: text; }
  * own right-click menu.
  */
 const PAGE_SCRIPT = `<script>(function () {
+  // Opened on its own in a browser tab, there is no panel to talk to: leave the page's own copy, find and menu alone.
+  if (parent === window) return;
   var mac = /Mac/.test(navigator.platform);
   var post = function (m) { parent.postMessage(m, "*"); };
   var matches = [], current = -1;
@@ -238,6 +240,17 @@ const PAGE_SCRIPT = `<script>(function () {
     menu.style.left = Math.max(0, Math.min(e.clientX, innerWidth - w - 2)) + "px";
     menu.style.top = Math.max(0, e.clientY + h > innerHeight ? e.clientY - h : e.clientY) + "px";
   }
+  // The webview's CSP only lets the frame show local servers, so links elsewhere (\\url{}, CRAN) go to the browser.
+  addEventListener("click", function (e) {
+    if (e.defaultPrevented || e.button !== 0) return;
+    var a = e.target.closest && e.target.closest("a[href]");
+    if (!a || !/^(https?:|mailto:)$/.test(a.protocol)) return;
+    var loopback = /^(127\\.0\\.0\\.1|localhost|\\[::1\\])$/.test(a.hostname);
+    if (a.protocol !== "mailto:" && (a.origin === location.origin || loopback)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    post({ type: "betteR-open", url: a.href });
+  }, true);
   addEventListener("contextmenu", function (e) {
     if (menu && menu.contains(e.target)) { e.preventDefault(); return; }
     e.preventDefault();
@@ -281,7 +294,7 @@ const PAGE_SCRIPT = `<script>(function () {
 })();</script>`;
 
 /** Applies themes the panel sends later (the user switched theme). */
-const THEME_LISTENER = `<script>addEventListener("message", function (e) {
+const THEME_LISTENER = `<script>if (parent !== window) addEventListener("message", function (e) {
   if (e.source !== parent || !e.data || e.data.type !== "betteR-theme") return;
   var root = document.documentElement;
   for (var k in e.data.vars) if (/^--vscode-[\\w-]+$/.test(k)) root.style.setProperty(k, e.data.vars[k]);
@@ -328,10 +341,12 @@ export class HelpPanel implements vscode.Disposable {
     /** The VS Code theme, as last reported by the panel. */
     theme: HelpTheme | undefined;
     private proxy: NavProxy | undefined;
+    /** Keeps `show` calls one at a time, so two of them can't each start a relay. */
+    private showing: Promise<unknown> = Promise.resolve();
     private panel: vscode.WebviewPanel | undefined;
     private readonly frames = new FrameOrigins();
-    /** Navigation started by Back/Forward, so the next report isn't a new entry. */
-    private traversing = false;
+    /** The page Back/Forward is going to, so its report isn't a new entry. */
+    private traversingTo: string | undefined;
 
     get current(): string | undefined {
         return this.history[this.index];
@@ -342,7 +357,13 @@ export class HelpPanel implements vscode.Disposable {
     }
 
     /** Shows a help URL from ark (on its local help server). */
-    async show(url: string): Promise<void> {
+    show(url: string): Promise<void> {
+        const run = this.showing.then(() => this.showNow(url));
+        this.showing = run.catch(() => undefined);
+        return run;
+    }
+
+    private async showNow(url: string): Promise<void> {
         const origin = new URL(url).origin;
         if (this.proxy?.target.origin !== origin) {
             this.proxy?.dispose();
@@ -371,7 +392,7 @@ export class HelpPanel implements vscode.Disposable {
     private go(i: number): void {
         if (i >= 0 && i < this.history.length) {
             this.index = i;
-            this.traversing = true;
+            this.traversingTo = this.history[i];
             this.post(true);
         }
     }
@@ -390,9 +411,11 @@ export class HelpPanel implements vscode.Disposable {
     /** A page finished loading in the panel (a requested page or a followed link). */
     private onNavigated(url: string, title: string): void {
         this.title = title;
-        if (this.traversing) {
-            this.traversing = false;
-        } else {
+        // If the page we went Back to never reported (it failed to load), a report of
+        // another page is a followed link, not the traversal finishing.
+        const traversed = this.traversingTo !== undefined && normalizeUrl(url) === this.traversingTo;
+        this.traversingTo = undefined;
+        if (!traversed) {
             this.push(url);
         }
         this.post(false);
@@ -436,9 +459,18 @@ export class HelpPanel implements vscode.Disposable {
                 case 'paste':
                     void vscode.env.clipboard.readText().then((text) => this.panel?.webview.postMessage({ type: 'paste', text }));
                     break;
-                case 'browser':
-                    if (this.current) {
-                        void vscode.env.openExternal(vscode.Uri.parse(this.current));
+                case 'browser': {
+                    // The page's own address on ark's server: the relay's injected script is for the panel.
+                    const upstream = this.current && this.proxy?.unmap(this.current);
+                    if (upstream) {
+                        void vscode.env.openExternal(vscode.Uri.parse(upstream));
+                    }
+                    break;
+                }
+                case 'open':
+                    // Links the frame's CSP won't load: web pages and mail addresses only.
+                    if (msg.url && /^(https?|mailto):/i.test(msg.url)) {
+                        void vscode.env.openExternal(vscode.Uri.parse(msg.url));
                     }
                     break;
             }
@@ -588,7 +620,9 @@ export class HelpPanel implements vscode.Disposable {
     if (!data) return;
     if (source === frame.contentWindow) {
       if (data.type === 'betteR-nav') vscode.postMessage({ type: 'nav', url: data.url, title: data.title });
-      else if (data.type === 'betteR-copy') vscode.postMessage({ type: 'copy', text: String(data.text) });
+      // Copy, like paste, only while the page has the focus: a copy follows a key press or menu click there.
+      else if (data.type === 'betteR-copy' && document.activeElement === frame && document.hasFocus()) vscode.postMessage({ type: 'copy', text: String(data.text) });
+      else if (data.type === 'betteR-open') vscode.postMessage({ type: 'open', url: String(data.url) });
       // Only while the page has the focus: a paste follows a key press or menu click there.
       else if (data.type === 'betteR-paste' && document.activeElement === frame && document.hasFocus()) vscode.postMessage({ type: 'paste' });
       else if (data.type === 'betteR-key') onKey(data.key);

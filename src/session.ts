@@ -376,6 +376,11 @@ export class Session implements vscode.Disposable {
         return this.kernel.pid !== undefined && this.kernel.exitCode === null && this.kernel.signalCode === null;
     }
 
+    /** Writes a failed background task to the betteR channel, not the extension host's unhandled rejections. */
+    private logFailure(what: string, task: Promise<unknown>): void {
+        task.catch((err) => this.output.appendLine(`${what} failed: ${(err as Error)?.message ?? err}`));
+    }
+
     private onIdeMessage(msg: IdeMessage): void {
         switch (msg.type) {
             case 'dap_port':
@@ -406,15 +411,15 @@ export class Session implements vscode.Disposable {
                 this.plots.onClose(msg.comm_id as string);
                 break;
             case 'show_html_file':
-                void this.showHtmlFile(msg.params as { path: string; title: string; destination: string });
+                this.logFailure('Showing HTML', this.showHtmlFile(msg.params as { path: string; title: string; destination: string }));
                 break;
             case 'show_url':
-                void this.showUrl((msg.params as { url: string }).url);
+                this.logFailure('Showing URL', this.showUrl((msg.params as { url: string }).url));
                 break;
             case 'show_help': {
                 const params = msg.params as { content: string; kind: string };
                 if (params.kind === 'url') {
-                    void this.help.show(params.content);
+                    this.logFailure('Showing help', this.help.show(params.content));
                 }
                 break;
             }
