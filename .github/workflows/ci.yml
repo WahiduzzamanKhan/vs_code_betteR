@@ -12,12 +12,17 @@ concurrency:
 
 jobs:
   test:
-    name: ${{ matrix.os }}
+    name: ${{ matrix.os }}${{ matrix.vscode != 'stable' && format(' (VS Code {0})', matrix.vscode) || '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        vscode: [stable]
+        include:
+          # The oldest VS Code the extension claims to support (engines.vscode).
+          - os: ubuntu-latest
+            vscode: '1.106.0'
     steps:
       # Side by side, as in development: the extension falls back to
       # ../betteR/target/debug/better.
@@ -97,12 +102,24 @@ jobs:
       - name: Integration tests
         working-directory: vs_code_betteR
         shell: bash
+        env:
+          VSCODE_TEST_VERSION: ${{ matrix.vscode }}
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             xvfb-run -a npm test
           else
             npm test
           fi
+
+      # VS Code's own logs from the test run (extension host, output channels).
+      - name: Upload VS Code logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vscode-logs-${{ matrix.os }}-${{ matrix.vscode }}
+          path: vs_code_betteR/.vscode-test/user-data/logs/
+          include-hidden-files: true
+          if-no-files-found: ignore
 
       - name: Kernel logs
         if: failure() && runner.os != 'Windows'
@@ -120,3 +137,28 @@ jobs:
             ForEach-Object { Join-Path $_.FullName 'ark.log' } |
             Where-Object { Test-Path $_ } |
             ForEach-Object { "::group::$_"; Get-Content $_; "::endgroup::" }
+
+  # Packages the VSIX on every push and pull request, not only on a release tag,
+  # and checks what is in it. One VSIX serves every OS.
+  vsix:
+    name: VSIX
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run package
+
+      - name: Check the VSIX
+        run: scripts/check-vsix.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: better-vscode-vsix
+          path: better-vscode.vsix

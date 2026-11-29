@@ -3,7 +3,13 @@ import * as path from 'path';
 import Mocha from 'mocha';
 
 export function run(): Promise<void> {
-    const mocha = new Mocha({ ui: 'tdd', color: true, timeout: 180_000 });
+    const mocha = new Mocha({
+        ui: 'tdd',
+        color: true,
+        timeout: 180_000,
+        // Run part of the suite: MOCHA_GREP='data explorer' npm test
+        grep: process.env.MOCHA_GREP || undefined,
+    });
     // Sorted, since readdir order differs between file systems, with the
     // suites that restart R last, which would disturb later suites.
     const last = ['environment.test.js', 'consoleSettings.test.js', 'shutdown.test.js'];
