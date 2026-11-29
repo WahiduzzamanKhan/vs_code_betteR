@@ -804,6 +804,13 @@ export class Session implements vscode.Disposable {
         if (this.debugSession) {
             void vscode.debug.stopDebugging(this.debugSession);
         }
+        // Nothing will answer these now; don't leave them waiting for their timeouts.
+        const gone = new Error('The R session ended');
+        for (const pending of [...this.pendingRpcs.values(), ...this.pendingRenders.values()]) {
+            pending.reject(gone);
+        }
+        this.pendingRpcs.clear();
+        this.pendingRenders.clear();
         this.disposables.forEach((d) => d.dispose());
         this.terminal?.dispose();
         try {

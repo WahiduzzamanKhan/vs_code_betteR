@@ -2,7 +2,7 @@ import * as assert from 'assert';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import type { BetteRApi } from '../../extension';
-import { matchesFilter } from '../../environment';
+import { matchesFilter, rExpression } from '../../environment';
 import type { EnvironmentExplorer, EnvNode } from '../../environment';
 import type { Session } from '../../session';
 
@@ -87,8 +87,10 @@ suite('betteR environment explorer: the live session in the side bar', () => {
             // Matching objects still expand in full.
             const beta = varNamed(envRoots(), 'flt_beta')!;
             assert.strictEqual(((await explorer.environment.getChildren(beta)) as EnvNode[]).length, 1);
-            // New objects are filtered as they arrive.
-            session.execute('flt_gamma <- 3; other_new <- 4');
+            // New objects are filtered as they arrive. One top-level
+            // expression, so both come in the same update from ark: the
+            // console runs `a; b` as two requests, each with its own update.
+            session.execute('{ flt_gamma <- 3; other_new <- 4 }');
             await waitFor('flt_gamma listed', () => varNamed(envRoots(), 'flt_gamma'), (n) => !!n);
             assert.ok(!varNamed(envRoots(), 'other_new'));
         } finally {
@@ -122,6 +124,32 @@ suite('betteR environment explorer: the live session in the side bar', () => {
         session.execute('detach("package:tools")');
     });
 
+    test('search path entries with the same name get their own ids and list their own objects', async () => {
+        session.execute('attach(list(dup_first = 1), name = "dup_env"); attach(list(dup_second = 2), name = "dup_env")');
+        try {
+            const entries = await waitFor(
+                'both dup_env entries on the search path',
+                async () => (await explorer.refresh(), explorer.searchPath.getChildren() as EnvNode[]),
+                (nodes) => nodes.filter((n) => n.type === 'search' && n.name === 'dup_env').length === 2,
+            );
+            const ids = entries.map((n) => explorer.searchPath.getTreeItem(n).id);
+            assert.strictEqual(new Set(ids).size, ids.length, `tree ids are unique: ${ids.join(', ')}`);
+            // The most recent attach comes first on the search path.
+            const [newer, older] = entries.filter((n) => n.type === 'search' && n.name === 'dup_env');
+            const objects = async (node: EnvNode) =>
+                ((await explorer.searchPath.getChildren(node)) as EnvNode[]).flatMap((o) => (o.type === 'object' ? [o.name] : []));
+            assert.deepStrictEqual(await objects(newer), ['dup_second']);
+            assert.deepStrictEqual(await objects(older), ['dup_first']);
+            // Code that refers to an object reaches the right entry too.
+            const [second] = (await explorer.searchPath.getChildren(newer)) as EnvNode[];
+            const [first] = (await explorer.searchPath.getChildren(older)) as EnvNode[];
+            assert.strictEqual(await session.evaluate(rExpression(second)!), 2);
+            assert.strictEqual(await session.evaluate(rExpression(first)!), 1);
+        } finally {
+            session.execute('detach("dup_env"); detach("dup_env")');
+        }
+    });
+
     test('removing an object updates the view at once, without running anything', async function () {
         // Replaces a vscode.window function, which only reaches an extension
         // loaded from this repo (see BETTER_TEST_EXTENSION in runTest.ts).
@@ -148,6 +176,29 @@ suite('betteR environment explorer: the live session in the side bar', () => {
         session.execute('rm(env_gone)');
     });
 
+    test('an object removed and then re-created with the same value shows again', async function () {
+        if (process.env.BETTER_TEST_EXTENSION) {
+            this.skip();
+        }
+        // NULL is one object, so ark sees no change when it's bound again.
+        session.execute('env_same <- NULL');
+        const node = await waitFor('env_same listed', () => varNamed(envRoots(), 'env_same'), (n) => !!n);
+        const confirm = vscode.window.showWarningMessage;
+        (vscode.window as { showWarningMessage: unknown }).showWarningMessage = async () => 'Remove';
+        try {
+            await vscode.commands.executeCommand('betteR.env.remove', node);
+        } finally {
+            (vscode.window as { showWarningMessage: unknown }).showWarningMessage = confirm;
+        }
+        assert.ok(!varNamed(envRoots(), 'env_same'), 'gone right after Remove');
+
+        // Refresh, as the view does after each prompt while it's visible.
+        session.execute('env_same <- NULL');
+        await waitFor('env_same back', async () => (await explorer.refresh(), varNamed(envRoots(), 'env_same')), (n) => !!n);
+        session.execute('rm(env_same)');
+        await waitFor('env_same gone', () => varNamed(envRoots(), 'env_same'), (n) => !n);
+    });
+
     test('hidden objects show on request and can be removed', async function () {
         // Replaces a vscode.window function, which only reaches an extension
         // loaded from this repo (see BETTER_TEST_EXTENSION in runTest.ts).
@@ -172,5 +223,150 @@ suite('betteR environment explorer: the live session in the side bar', () => {
         }
         await waitFor('.env_hidden removed', async () => (await explorer.refresh(), varNamed(envRoots(), '.env_hidden')), (n) => !n);
         await explorer.setShowHidden(false);
+    });
+
+    test('hidden objects R cannot read are listed as errors, and nothing is forced or run', async () => {
+        session.execute(
+            [
+                '.env_flag <- 0',
+                'delayedAssign(".env_bad", stop("boom"))',
+                'makeActiveBinding(".env_active", function() { .env_flag <<- .env_flag + 1; 1 }, globalenv())',
+                '.env_miss <- quote(expr = )',
+                '.env_ok <- 1',
+            ].join('; '),
+        );
+        try {
+            await explorer.setShowHidden(true);
+            const nodes = await waitFor(
+                'hidden objects listed',
+                async () => (await explorer.refresh(), envRoots()),
+                (n) => !!varNamed(n, '.env_ok') && !!varNamed(n, '.env_bad') && !!varNamed(n, '.env_miss') && !!varNamed(n, '.env_active'),
+            );
+            assert.strictEqual(varNamed(nodes, '.env_bad')!.variable.display_type, '<error>');
+            assert.match(varNamed(nodes, '.env_bad')!.variable.display_value, /boom/);
+            assert.strictEqual(varNamed(nodes, '.env_miss')!.variable.display_type, '<error>');
+            assert.strictEqual(varNamed(nodes, '.env_active')!.variable.display_type, 'active binding');
+            assert.strictEqual(varNamed(nodes, '.env_ok')!.variable.display_type, 'numeric');
+            // The other views still update while a hidden object is unreadable.
+            assert.ok(explorer.state && explorer.searchPath.getChildren());
+            assert.ok((explorer.searchPath.getChildren() as EnvNode[]).length > 0);
+            assert.ok((explorer.info.getChildren() as EnvNode[]).length > 0);
+            assert.strictEqual(await session.evaluate('.env_flag'), 0, 'the active binding was never read');
+        } finally {
+            await explorer.setShowHidden(false);
+            session.execute('rm(list = c(".env_flag", ".env_bad", ".env_active", ".env_miss", ".env_ok"), envir = globalenv())');
+        }
+    });
+
+    test('expanding an object with more than 1000 parts ends in a "… N more" node', async () => {
+        session.execute('env_big <- as.numeric(1:1500); env_edge <- as.numeric(1:1000)');
+        const big = await waitFor('env_big listed', () => varNamed(envRoots(), 'env_big'), (n) => !!n);
+        const children = (await explorer.environment.getChildren(big)) as EnvNode[];
+        assert.strictEqual(children.length, 1001);
+        const more = children[1000];
+        assert.deepStrictEqual(more, { type: 'more', count: 500 });
+        assert.strictEqual(explorer.environment.getTreeItem(more).label, '… 500 more');
+
+        // Exactly 1000 parts are all shown, with no marker.
+        const edge = await waitFor('env_edge listed', () => varNamed(envRoots(), 'env_edge'), (n) => !!n);
+        const all = (await explorer.environment.getChildren(edge)) as EnvNode[];
+        assert.strictEqual(all.length, 1000);
+        assert.ok(all.every((n) => n.type === 'var'));
+        session.execute('rm(env_big, env_edge)');
+    });
+
+    test('a refresh requested while one is running is not dropped', async () => {
+        assert.ok(!(await session.evaluate<string[]>('search()')).includes('package:splines'), 'splines starts detached');
+        await explorer.refreshState();
+        // Holds the first state read until released, as when R takes a while to answer.
+        const original = session.evaluate;
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        let held = false;
+        session.evaluate = async function <T>(this: Session, code: string): Promise<T> {
+            const result = await original.call(this, code);
+            if (!held && code.includes('search_versions')) {
+                held = true;
+                await gate;
+            }
+            return result as T;
+        };
+        try {
+            const first = explorer.refreshState();
+            await waitFor('the first read to be held', () => held, (h) => h);
+            // library() after the first read: only a second read sees it.
+            await original.call(session, 'library(splines)');
+            const second = explorer.refreshState();
+            release();
+            await Promise.all([first, second]);
+            assert.ok(explorer.state!.search.includes('package:splines'), 'the later request was run');
+            const attached = explorer.searchPath.getChildren() as EnvNode[];
+            assert.ok(attached.some((n) => n.type === 'search' && n.name === 'package:splines'));
+        } finally {
+            session.evaluate = original;
+            release();
+            session.execute('detach("package:splines")');
+        }
+    });
+
+    test('a refresh only redraws the views whose data changed', async () => {
+        // Settled: nothing from earlier tests still on its way.
+        await waitFor(
+            'the state to settle',
+            async () => (await explorer.refreshState(), explorer.state!.search),
+            (search) => !search.includes('package:splines'),
+        );
+        await explorer.refreshState();
+        const fired: string[] = [];
+        const listeners = (['environment', 'searchPath', 'namespaces', 'info'] as const).map((name) =>
+            explorer[name].onDidChangeTreeData(() => fired.push(name)),
+        );
+        try {
+            await explorer.refreshState();
+            assert.deepStrictEqual(fired, [], 'nothing changed, nothing redrawn');
+            await session.evaluate('library(splines)');
+            await explorer.refreshState();
+            assert.deepStrictEqual(fired.sort(), ['info', 'namespaces', 'searchPath']);
+            fired.length = 0;
+            await explorer.refreshState(true);
+            assert.deepStrictEqual(fired.sort(), ['environment', 'info', 'namespaces', 'searchPath'], 'forced: all four');
+        } finally {
+            listeners.forEach((l) => l.dispose());
+            session.execute('detach("package:splines")');
+        }
+    });
+});
+
+// Restarts R, so it runs after the other suites (see index.ts).
+suite('betteR environment explorer: after Restart R', () => {
+    test('a refresh left over from the old session does not block the new one', async function () {
+        const api = await vscode.extensions.getExtension<BetteRApi>('better.better-vscode')!.activate();
+        const old = await api.ready();
+        const explorer = api.environment;
+        await explorer.refreshState();
+        assert.ok(explorer.state, 'the old session is read');
+
+        // R stops answering: the state read and another request wait for an answer that never comes.
+        const send = old.ide.send.bind(old.ide);
+        old.ide.send = (msg) => (msg.type === 'comm_rpc' ? undefined : send(msg));
+        const stuck = explorer.refreshState();
+        const pending = old.evaluate('1').then(
+            () => 'answered',
+            (err: Error) => err.message,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 500));
+
+        await vscode.commands.executeCommand('betteR.restart');
+        const fresh = await api.ready();
+        assert.notStrictEqual(fresh, old);
+
+        // Ending the session rejects what it still had pending, instead of leaving it for the 15 s timeout.
+        assert.match(await pending, /ended/);
+        await stuck;
+        const started = Date.now();
+        await explorer.refreshState();
+        assert.ok(Date.now() - started < 10_000, 'the new session was read without waiting for the old one');
+        assert.ok(explorer.state && (explorer.searchPath.getChildren() as EnvNode[]).length > 0, 'the Session views are filled');
+        fresh.openConsole(true);
     });
 });

@@ -475,10 +475,12 @@
     }
   },
   "scripts": {
-    "compile": "tsc -p .",
+    "clean": "node -e \"require('fs').rmSync('out', { recursive: true, force: true })\"",
+    "compile": "npm run clean && tsc -p .",
     "watch": "tsc -p . --watch",
     "test": "npm run compile && node ./out/test/runTest.js",
-    "package": "npm run compile && vsce package -o better-vscode.vsix"
+    "vscode:prepublish": "npm run compile",
+    "package": "vsce package -o better-vscode.vsix"
   },
   "dependencies": {
     "vscode-languageclient": "^11.0.0"
