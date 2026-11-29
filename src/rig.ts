@@ -220,17 +220,50 @@ export function rigList(): Promise<RigVersion[] | undefined> {
     });
 }
 
-/** The version of the R in `rHome`, by running `R --version`; `undefined` if that fails. */
-export function rVersionOf(rHome: string): Promise<string | undefined> {
-    const bin = [path.join(rHome, 'bin', 'R'), path.join(rHome, 'bin', 'R.exe')].find(isFileOnDisk);
-    if (!bin) {
-        return Promise.resolve(undefined);
-    }
+/**
+ * The R launchers inside an R home to try, best first. On Windows `bin/R.exe`
+ * comes first: a `bin/R` shell script may sit beside it, and Node can't run that.
+ */
+export function rLauncherCandidates(rHome: string, platform: NodeJS.Platform = process.platform): string[] {
+    const api = platform === 'win32' ? pathModule.win32 : pathModule.posix;
+    return platform === 'win32'
+        ? [api.join(rHome, 'bin', 'R.exe'), api.join(rHome, 'bin', 'x64', 'R.exe'), api.join(rHome, 'bin', 'R')]
+        : [api.join(rHome, 'bin', 'R')];
+}
+
+/** The version from `include/Rversion.h` (`#define R_MAJOR "4"`, `#define R_MINOR "4.1"`), which every R install has. */
+export function parseRVersionHeader(text: string): string | undefined {
+    const major = /#\s*define\s+R_MAJOR\s+"(\d+)"/.exec(text)?.[1];
+    const minor = /#\s*define\s+R_MINOR\s+"(\d+\.\d+)"/.exec(text)?.[1];
+    return major && minor ? `${major}.${minor}` : undefined;
+}
+
+/** Runs `R --version`; the text it printed on stdout and stderr (R may use either), whatever the exit code. */
+function runRVersion(exe: string, env?: NodeJS.ProcessEnv): Promise<string> {
     return new Promise((resolve) => {
-        cp.execFile(bin, ['--version'], { timeout: 15_000, windowsHide: true, env: rEnvironment(rHome) }, (err, stdout) =>
-            resolve(err ? undefined : parseRVersionOutput(stdout)),
+        cp.execFile(exe, ['--version'], { timeout: 30_000, windowsHide: true, ...(env && { env }) }, (_err, stdout, stderr) =>
+            resolve(`${stdout ?? ''}\n${stderr ?? ''}`),
         );
     });
+}
+
+/**
+ * The version of the R in `rHome`: from `R --version` (stdout or stderr, CRLF
+ * or not), else from the home's `include/Rversion.h`. `undefined` if neither
+ * tells. Never throws.
+ */
+export async function rVersionOf(rHome: string): Promise<string | undefined> {
+    for (const exe of rLauncherCandidates(rHome).filter(isFileOnDisk)) {
+        const version = parseRVersionOutput(await runRVersion(exe, rEnvironment(rHome)));
+        if (version) {
+            return version;
+        }
+    }
+    try {
+        return parseRVersionHeader(fs.readFileSync(path.join(rHome, 'include', 'Rversion.h'), 'utf8'));
+    } catch {
+        return undefined;
+    }
 }
 
 /**
@@ -286,9 +319,5 @@ export function detectRVersion(configuredHome?: string): Promise<string | undefi
     if (!r) {
         return Promise.resolve(undefined);
     }
-    return new Promise((resolve) => {
-        cp.execFile(r, ['--version'], { timeout: 15_000, windowsHide: true }, (err, stdout) =>
-            resolve(err ? undefined : parseRVersionOutput(stdout)),
-        );
-    });
+    return runRVersion(r).then(parseRVersionOutput);
 }

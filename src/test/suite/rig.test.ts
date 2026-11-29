@@ -1,7 +1,9 @@
 import * as assert from 'assert';
 import {
     findRigVersion,
+    parseRVersionHeader,
     parseRVersionOutput,
+    rLauncherCandidates,
     parseRigList,
     pickRHome,
     rEnvironment,
@@ -92,6 +94,21 @@ suite('betteR: rig', () => {
     test('reads the version from R --version', () => {
         assert.strictEqual(parseRVersionOutput('R version 4.4.1 (2024-06-14) -- "Race for Your Life"'), '4.4.1');
         assert.strictEqual(parseRVersionOutput('nope'), undefined);
+        // Windows: CRLF line endings, and R may print on stderr (the run joins both streams).
+        assert.strictEqual(parseRVersionOutput('\r\nR version 4.4.1 (2024-06-14) -- "Race for Your Life"\r\nCopyright (C) 2024\r\n'), '4.4.1');
+        assert.strictEqual(parseRVersionOutput('\n\nR version 4.5.0 (2025-04-11 ucrt) -- "x"\r\n'), '4.5.0');
+    });
+
+    test('reads the version from Rversion.h, and picks the launcher per platform', () => {
+        assert.strictEqual(parseRVersionHeader('#define R_MAJOR "4"\r\n#define R_MINOR "4.1"\r\n'), '4.4.1');
+        assert.strictEqual(parseRVersionHeader('# define R_MAJOR\t"4"\n#  define R_MINOR "6.2"'), '4.6.2');
+        assert.strictEqual(parseRVersionHeader('nothing'), undefined);
+        assert.deepStrictEqual(rLauncherCandidates('C:\\R\\R-4.4.1', 'win32'), [
+            'C:\\R\\R-4.4.1\\bin\\R.exe',
+            'C:\\R\\R-4.4.1\\bin\\x64\\R.exe',
+            'C:\\R\\R-4.4.1\\bin\\R',
+        ]);
+        assert.deepStrictEqual(rLauncherCandidates('/opt/R/4.4.1/lib/R', 'linux'), ['/opt/R/4.4.1/lib/R/bin/R']);
     });
 
     test('resolveRVersion: empty means no change; unknown names fail with a reason', async () => {

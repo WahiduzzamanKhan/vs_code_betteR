@@ -1,8 +1,9 @@
 import * as assert from 'assert';
 import * as cp from 'child_process';
+import * as fs from 'fs';
 import * as vscode from 'vscode';
 import type { BetteRApi } from '../../extension';
-import { sameRHome } from '../../rig';
+import { rLauncherCandidates, rVersionOf, sameRHome } from '../../rig';
 import { extensionApi, waitFor } from './helpers';
 
 /** The R home of the R on PATH, or undefined if there is none (then the suite skips). */
@@ -57,7 +58,9 @@ suite('betteR: R version (betteR.rVersion)', () => {
         const reported = await waitFor('R_HOME in R', () => session.evaluate<string[]>('Sys.getenv("R_HOME")'), (v) => !!v);
         // R reports forward slashes on Windows.
         assert.ok(sameRHome([reported].flat()[0], rHome!), `${reported} vs ${rHome}`);
-        assert.ok(await session.rVersion, 'the status bar needs the version');
+        const version = await session.rVersion;
+        const seen = rLauncherCandidates(rHome!).map((f) => `${f}: ${fs.existsSync(f) ? 'exists' : 'missing'}`);
+        assert.ok(version, `the status bar needs the version; detection saw R_HOME ${rHome}, ${seen.join(', ')}, direct: ${await rVersionOf(rHome!)}`);
     });
 
     test('a name that no R matches fails the start with a reason instead of picking another R', async () => {
