@@ -5,7 +5,7 @@ import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { LanguageClient, LanguageClientOptions, ServerOptions } from 'vscode-languageclient/node';
+import { LanguageClient, LanguageClientOptions, ServerOptions, State } from 'vscode-languageclient/node';
 import { executableName, existingFile, findInstalled, findOnPath } from './binary';
 import { failureReasonIn } from './arkLog';
 import { ConsoleNeeded, checkConsoleVersion } from './compat';
@@ -57,6 +57,16 @@ function resolveBinary(setting: string, envVar: string | undefined, name: string
         );
     }
     return found;
+}
+
+/**
+ * The directory R, its language server and the console all start in: the first
+ * workspace folder on the local (or remote-host) file system, else `home`. A
+ * virtual folder (`vscode-vfs:`, ...) has no path to run a process in. With
+ * several folders open, the first `file:` one wins.
+ */
+export function sessionCwd(folders: readonly { uri: { scheme: string; fsPath: string } }[] | undefined, home = os.homedir()): string {
+    return folders?.find((f) => f.uri.scheme === 'file')?.uri.fsPath ?? home;
 }
 
 /** The console terminals of every session, including restarted ones. */
@@ -191,7 +201,7 @@ export class Session implements vscode.Disposable {
         readonly logFile: string,
         private readonly dir: string,
         readonly consolePath: string,
-        readonly cwd: string | undefined,
+        readonly cwd: string,
         readonly client: LanguageClient,
         readonly ide: IdeChannel,
         readonly htmlServer: HtmlServer,
@@ -219,10 +229,17 @@ export class Session implements vscode.Disposable {
             this.variablesEvents,
             this.promptStates,
             ide.onMessage((msg) => this.onIdeMessage(msg)),
+            // A (re)started server has never seen the console document: open it again.
+            client.onDidChangeState((e) => {
+                if (e.newState === State.Running) {
+                    this.consoleDocVersion = 0;
+                }
+            }),
             ide.onIncompatible((problem) => {
                 output.appendLine(problem.message);
                 if (problem.update === 'console') {
-                    void offerInstall(problem.message, 'update');
+                    // The running console (`better.exe`) can't be replaced on Windows: stop R first.
+                    void offerInstall(problem.message, 'update', undefined, () => this.dispose());
                 } else {
                     void vscode.window.showErrorMessage(`betteR: ${problem.message}`);
                 }
@@ -299,7 +316,7 @@ export class Session implements vscode.Disposable {
             ide = await IdeChannel.listen();
             htmlServer = await HtmlServer.start();
 
-            const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+            const cwd = sessionCwd(vscode.workspace.workspaceFolders);
             // The kernel's half of the `betteR.console.*` settings (startup.r_home).
             const kernelSettings = kernelSetArgs(userConsoleSettings(), Boolean(arkOverride));
             output.appendLine(`Starting R kernel: ${[kernelCommand, ...kernelArgs, ...kernelSettings].join(' ')}`);
@@ -318,7 +335,7 @@ export class Session implements vscode.Disposable {
                     logFile,
                     ...kernelSettings,
                 ],
-                { cwd: cwd ?? os.homedir(), stdio: ['ignore', 'ignore', 'pipe'] },
+                { cwd, stdio: ['ignore', 'ignore', 'pipe'] },
             );
 
             let stderrTail = '';
@@ -486,9 +503,13 @@ export class Session implements vscode.Disposable {
                 }
                 break;
             }
-            case 'open_with_system':
-                void vscode.env.openExternal(vscode.Uri.file((msg.params as { path: string }).path));
+            case 'open_with_system': {
+                // In a remote window the path is on the remote host: `openExternal`
+                // would hand it to the local OS, where it doesn't exist.
+                const uri = vscode.Uri.file((msg.params as { path: string }).path);
+                void (vscode.env.remoteName ? vscode.commands.executeCommand('vscode.open', uri) : vscode.env.openExternal(uri));
                 break;
+            }
             case 'plot_render_reply': {
                 const pending = this.pendingRenders.get(msg.id as number);
                 this.pendingRenders.delete(msg.id as number);
@@ -636,7 +657,7 @@ export class Session implements vscode.Disposable {
             this.startingDebug = true;
             void vscode.debug
                 .startDebugging(
-                    vscode.workspace.workspaceFolders?.[0],
+                    vscode.workspace.workspaceFolders?.find((f) => f.uri.fsPath === this.cwd),
                     // The R terminal is the debug console; keep VS Code's from replacing it.
                     { type: 'ark', request: 'attach', name: 'R', internalConsoleOptions: 'neverOpen' },
                     { suppressSaveBeforeStart: true },
@@ -678,9 +699,15 @@ export class Session implements vscode.Disposable {
     private async syncConsoleDoc(text: string, offset: number): Promise<{ line: number; character: number }> {
         this.consoleDocVersion += 1;
         if (this.consoleDocVersion === 1) {
-            await this.client.sendNotification('textDocument/didOpen', {
-                textDocument: { uri: CONSOLE_DOC_URI, languageId: 'r', version: 1, text },
-            });
+            try {
+                await this.client.sendNotification('textDocument/didOpen', {
+                    textDocument: { uri: CONSOLE_DOC_URI, languageId: 'r', version: 1, text },
+                });
+            } catch (err) {
+                // Not opened: the next call has to open it, not change it.
+                this.consoleDocVersion = 0;
+                throw err;
+            }
         } else {
             await this.client.sendNotification('textDocument/didChange', {
                 textDocument: { uri: CONSOLE_DOC_URI, version: this.consoleDocVersion },

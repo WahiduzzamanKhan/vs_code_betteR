@@ -20,6 +20,12 @@
   "activationEvents": [
     "onLanguage:r"
   ],
+  "capabilities": {
+    "virtualWorkspaces": false,
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
   "contributes": {
     "commands": [
       {
@@ -177,11 +183,13 @@
       "title": "betteR",
       "properties": {
         "betteR.arkPath": {
+          "scope": "machine-overridable",
           "type": "string",
           "default": "",
           "description": "Optional: a separate ark binary to run R instead of the kernel built into `better`. Leave empty to use the built-in kernel."
         },
         "betteR.consolePath": {
+          "scope": "machine-overridable",
           "type": "string",
           "default": "",
           "description": "Path to the better binary (console and built-in R kernel); `better.exe` on Windows. Empty: `better` (`better.exe` on Windows) on PATH, then ../betteR/target/debug/better."
@@ -192,6 +200,7 @@
           "description": "Open the R console in a terminal when the session starts."
         },
         "betteR.console.startup.r_home": {
+          "scope": "machine-overridable",
           "type": "string",
           "default": "",
           "markdownDescription": "R installation to use (its `R_HOME`). Empty: `$R_HOME`, else `R RHOME`. Used by the R kernel, unless `#betteR.arkPath#` is set. A change asks you to restart R, which ends the session and its variables. Left unset, the console's `config.toml` decides.",

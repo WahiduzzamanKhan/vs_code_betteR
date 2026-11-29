@@ -77,11 +77,14 @@ export async function resolveInstallTag(): Promise<string | undefined> {
  * install command in a terminal the user can watch, copy it, or open the
  * instructions. After installing, "Start R" starts a session without
  * restarting VS Code (the console is then found in its install directory).
+ * `beforeRun` runs first when the user chooses to install here (not to copy):
+ * on Windows the installer can't replace a `better.exe` that is running.
  */
 export async function offerInstall(
     message: string,
     kind: 'install' | 'update',
     resolveTag: () => Promise<string | undefined> = resolveInstallTag,
+    beforeRun?: () => Promise<void>,
 ): Promise<void> {
     const run = kind === 'install' ? 'Install' : 'Update';
     const choice = await vscode.window.showErrorMessage(`betteR: ${message}`, run, 'Copy Command', 'Instructions');
@@ -94,6 +97,7 @@ export async function offerInstall(
     const command = installCommand(process.platform, await resolveTag());
     let next: string;
     if (choice === run) {
+        await beforeRun?.();
         const terminal = vscode.window.createTerminal({ name: `${run} betteR console` });
         terminal.show();
         terminal.sendText(command);
