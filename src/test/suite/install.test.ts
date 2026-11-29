@@ -1,6 +1,6 @@
 import * as assert from 'assert';
 import * as vscode from 'vscode';
-import { INSTALL_DOCS, installCommand, offerInstall } from '../../install';
+import { INSTALL_DOCS, installCommand, newestInMinorLine, offerInstall } from '../../install';
 
 type Stubbed = Record<string, unknown>;
 
@@ -30,7 +30,7 @@ suite('betteR: installing the console', () => {
      * Runs `offerInstall` with the user clicking `click` on the error and
      * dismissing the follow-up; records what it did instead of doing it.
      */
-    async function offer(click: string | undefined, kind: 'install' | 'update' = 'install') {
+    async function offer(click: string | undefined, kind: 'install' | 'update' = 'install', tag?: string) {
         const shown: { error?: string[]; info?: string; terminal?: string; sent?: string; opened?: string } = {};
         const fakeTerminal = { show: () => undefined, sendText: (t: string) => (shown.sent = t) };
         await stub(vscode.window, 'showErrorMessage', (m: string, ...items: string[]) => {
@@ -48,7 +48,7 @@ suite('betteR: installing the console', () => {
                     stub(vscode.env, 'openExternal', (uri: vscode.Uri) => {
                         shown.opened = uri.toString(true);
                         return Promise.resolve(true);
-                    }, () => offerInstall('not installed', kind)),
+                    }, () => offerInstall('not installed', kind, () => Promise.resolve(tag))),
                 ),
             ),
         );
@@ -68,6 +68,22 @@ suite('betteR: installing the console', () => {
         assert.strictEqual(shown.terminal, 'Install betteR console');
         assert.strictEqual(shown.sent, installCommand());
         assert.match(shown.info ?? '', /start R/);
+    });
+
+    test('the command installs the newest console of the extension\'s minor line', () => {
+        assert.match(installCommand('linux', 'v0.2.3'), /\/releases\/download\/v0\.2\.3\/better-installer\.sh \| sh$/);
+        assert.match(installCommand('win32', 'v0.2.3'), /\/releases\/download\/v0\.2\.3\/better-installer\.ps1 /);
+        const tags = ['v0.3.0', 'v0.2.10', 'v0.2.9', 'v0.2.0', 'v0.1.7', 'v1.2.0', 'v0.2.11-rc.1', 'nightly'];
+        assert.strictEqual(newestInMinorLine(tags, '0.2.0'), 'v0.2.10');
+        assert.strictEqual(newestInMinorLine(tags, '0.2.4-rc.1'), 'v0.2.10');
+        assert.strictEqual(newestInMinorLine(tags, '0.3.1'), 'v0.3.0');
+        assert.strictEqual(newestInMinorLine(tags, '0.4.0'), undefined);
+        assert.strictEqual(newestInMinorLine(tags, 'dev'), undefined);
+    });
+
+    test('Install uses the release in the extension\'s minor line when there is one', async () => {
+        const shown = await offer('Update', 'update', 'v0.2.4');
+        assert.strictEqual(shown.sent, installCommand(process.platform, 'v0.2.4'));
     });
 
     test('Copy Command copies it and runs nothing', async () => {

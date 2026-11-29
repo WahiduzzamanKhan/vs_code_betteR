@@ -39,12 +39,65 @@ function rTempDirs(): Set<string> {
     return new Set(fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('Rtmp')));
 }
 
-/** Where the console keeps its config.toml for this user (see the betteR README). */
-function userConfigFile(): string {
-    if (process.platform === 'win32') {
-        return path.join(process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming'), 'better', 'config.toml');
+/**
+ * The console the tests use: `betteR.consolePath` from the test VS Code's user
+ * settings (as CI writes it), else the sibling checkout's debug build, which
+ * is also where the extension looks.
+ */
+function consoleBinary(repo: string): string | undefined {
+    const exe = process.platform === 'win32' ? 'better.exe' : 'better';
+    const candidates: string[] = [];
+    try {
+        const settings = JSON.parse(fs.readFileSync(path.join(repo, '.vscode-test/user-data/User/settings.json'), 'utf8'));
+        if (typeof settings['betteR.consolePath'] === 'string' && settings['betteR.consolePath']) {
+            candidates.push(settings['betteR.consolePath']);
+        }
+    } catch {
+        // No settings file: fall back to the sibling build.
     }
-    return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'better', 'config.toml');
+    candidates.push(path.resolve(repo, '../betteR/target/debug', exe));
+    return candidates.find((c) => fs.existsSync(c));
+}
+
+/** Set when the console has no `--print-config`: it may not write a config template either. */
+let legacyConsole = false;
+
+/** `userConfigFile` for consoles without `--print-config`: the console's rules, copied. */
+function legacyConfigFile(): string {
+    const named = process.env.BETTER_CONFIG;
+    if (named) {
+        return named;
+    }
+    const xdg = process.platform === 'win32' ? process.env.APPDATA : process.env.XDG_CONFIG_HOME;
+    const base = xdg && path.isAbsolute(xdg) ? xdg : process.platform === 'win32'
+        ? path.join(os.homedir(), 'AppData', 'Roaming')
+        : path.join(os.homedir(), '.config');
+    return path.join(base, 'better', 'config.toml');
+}
+
+/**
+ * Where the console keeps its config.toml for this user, asked of the console
+ * itself (`--print-config` names the file in its first line), so `BETTER_CONFIG`
+ * and the platform's rules are the console's, not a copy of them here.
+ */
+function userConfigFile(repo: string): string {
+    const better = consoleBinary(repo);
+    if (!better) {
+        throw new Error('No console found to ask for its config file: set betteR.consolePath in the test VS Code\'s settings.');
+    }
+    let out: string;
+    try {
+        out = cp.execFileSync(better, ['--print-config'], { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+        // Consoles before 0.3 (the oldest supported one, in CI) have no --print-config.
+        legacyConsole = true;
+        return legacyConfigFile();
+    }
+    const m = /^# (.+?)(?: \(not found\))?\r?$/m.exec(out.split('\n')[0]);
+    if (!m) {
+        throw new Error(`Unexpected first line of ${better} --print-config: ${out.split('\n')[0]}`);
+    }
+    return m[1];
 }
 
 /** Size and modification time, or `missing`. */
@@ -80,7 +133,7 @@ async function main(): Promise<void> {
     // The console writes its config.toml on first start: keep it, and any
     // settings in it, away from the developer's own (and read none of theirs).
     const configHome = fs.mkdtempSync(path.join(os.tmpdir(), 'better-config-'));
-    const realConfig = userConfigFile();
+    const realConfig = userConfigFile(repo);
     const realBefore = fileState(realConfig);
 
     try {
@@ -103,7 +156,7 @@ async function main(): Promise<void> {
             },
         });
         // The console wrote its template there, so it read that file, not the user's.
-        if (!fs.existsSync(path.join(configHome, 'better', 'config.toml'))) {
+        if (!legacyConsole && !fs.existsSync(path.join(configHome, 'better', 'config.toml'))) {
             throw new Error(`The console didn't use the test config in ${configHome}`);
         }
     } finally {
