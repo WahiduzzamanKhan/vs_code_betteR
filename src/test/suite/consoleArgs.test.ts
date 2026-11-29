@@ -1,7 +1,7 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
-import { CONSOLE_SETTING_KEYS, consoleArgs, kernelArgs, userSetValue } from '../../consoleSettings';
+import { CONSOLE_SETTING_KEYS, consoleArgs, kernelArgs, settingChange, userSetValue } from '../../consoleSettings';
 
 const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../package.json'), 'utf8'));
 const properties: Record<string, { type: string; default: unknown; enum?: string[]; minimum?: number; maximum?: number }> =
@@ -212,5 +212,31 @@ suite('Console settings: newline keybindings', () => {
         for (const v of ['auto', 'alt_enter']) {
             assert.deepStrictEqual(sent(v, false), { 'shift+enter': undefined, 'alt+enter': undefined });
         }
+    });
+});
+
+suite('Console settings: what a change needs', () => {
+    const changed = (key: string) => (section: string) => key === section || key.startsWith(`${section}.`) || section.startsWith(`${key}.`);
+
+    test('console-only settings reopen the console, not R', () => {
+        for (const key of CONSOLE_SETTING_KEYS.filter((k) => k !== 'startup.r_home' && k !== 'editing.newline')) {
+            assert.strictEqual(settingChange(changed(`betteR.console.${key}`), false), 'console', key);
+        }
+    });
+
+    test('startup.r_home and the binary paths need a new R session', () => {
+        assert.strictEqual(settingChange(changed('betteR.console.startup.r_home'), false), 'session');
+        assert.strictEqual(settingChange(changed('betteR.consolePath'), false), 'session');
+        assert.strictEqual(settingChange(changed('betteR.arkPath'), true), 'session');
+    });
+
+    test('startup.r_home only reopens the console when a separate ark runs R', () => {
+        assert.strictEqual(settingChange(changed('betteR.console.startup.r_home'), true), 'console');
+    });
+
+    test('editing.newline and unrelated settings need nothing', () => {
+        assert.strictEqual(settingChange(changed('betteR.console.editing.newline'), false), 'none');
+        assert.strictEqual(settingChange(changed('betteR.openConsoleOnStart'), false), 'none');
+        assert.strictEqual(settingChange(changed('editor.fontSize'), false), 'none');
     });
 });

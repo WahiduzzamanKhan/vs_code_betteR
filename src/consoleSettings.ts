@@ -90,3 +90,27 @@ export function userConsoleSettings(): ConsoleSettingValues {
     }
     return values;
 }
+
+/** What a configuration change needs: nothing, a new console terminal (R keeps running), or a new R session. */
+export type SettingChange = 'none' | 'console' | 'session';
+
+/**
+ * What a change to the betteR settings needs. `affects` is
+ * `ConfigurationChangeEvent.affectsConfiguration`. Only the kernel's own
+ * settings (`startup.r_home`, the binary paths) need a new R session; the
+ * other console settings are console arguments, read when the terminal opens.
+ * `editing.newline` needs nothing: the keybindings read it at once.
+ */
+export function settingChange(affects: (section: string) => boolean, arkOverride: boolean): SettingChange {
+    if (affects('betteR.consolePath') || affects('betteR.arkPath')) {
+        return 'session';
+    }
+    // With a separate ark, the console's r_home isn't used by the kernel.
+    if (!arkOverride && affects('betteR.console.startup.r_home')) {
+        return 'session';
+    }
+    const consoleKeys = CONSOLE_SETTING_KEYS.filter((k) => k !== 'startup.r_home' && k !== 'editing.newline');
+    return consoleKeys.some((k) => affects(`betteR.console.${k}`)) || (arkOverride && affects('betteR.console.startup.r_home'))
+        ? 'console'
+        : 'none';
+}

@@ -123,14 +123,35 @@ suite('betteR: console settings from VS Code', () => {
         assert.strictEqual(await session.evaluate<number>('1 + 1'), 2);
     });
 
+    test('changing a console setting while the console runs reopens the console and keeps R running', async () => {
+        const before = session.terminal!;
+        assert.strictEqual(before.exitStatus, undefined, 'the console should be running');
+        await session.evaluate('kept_by_reopen <- 123');
+        prompts.length = 0;
+        await config().update('completion.max_suggestions', 9, vscode.ConfigurationTarget.Workspace);
+        const after = await waitFor('the reopened console', () => session.terminal, (t) => t !== undefined && t !== before);
+        assert.ok(after!.exitStatus === undefined);
+        assert.ok(terminalSets(session).includes('completion.max_suggestions=9'), JSON.stringify(terminalSets(session)));
+        assert.strictEqual(await api.ready(), session, 'the session should not restart');
+        assert.strictEqual(await session.evaluate<number>('kept_by_reopen'), 123, 'the R session lost its variables');
+        assert.deepStrictEqual(prompts, [], 'a console setting should not prompt');
+        // editing.newline takes effect at once: no prompt, no new console.
+        await config().update('editing.newline', 'shift_enter', vscode.ConfigurationTarget.Workspace);
+        await new Promise((r) => setTimeout(r, 800));
+        assert.strictEqual(session.terminal, after);
+        assert.deepStrictEqual(prompts, []);
+    });
+
     test('changing a setting while the console runs offers a restart, which passes startup.r_home to the kernel', async () => {
         assert.ok(session.terminal && session.terminal.exitStatus === undefined, 'the console should be running');
         const rHome = ([] as string[]).concat(await session.evaluate<string | string[]>('R.home()'))[0];
         prompts.length = 0;
-        answer = 'Restart';
+        answer = 'Restart R';
         await config().update('startup.r_home', rHome, vscode.ConfigurationTarget.Workspace);
         await waitFor('the restart prompt', () => prompts.length, (n) => n > 0, 10_000);
-        assert.deepStrictEqual(prompts, ['Restart the R console to apply.']);
+        assert.deepStrictEqual(prompts, [
+            'Restart R to apply this setting. The restart ends the current R session and its variables.',
+        ]);
         answer = undefined;
 
         // Not api.ready() while restarting: between the old session ending

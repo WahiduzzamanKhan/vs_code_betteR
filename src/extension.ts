@@ -4,6 +4,7 @@ import { ConsoleNeeded } from './compat';
 import { offerInstall } from './install';
 import { EnvironmentExplorer, EnvNode, rExpression } from './environment';
 import { Session, trackConsoleFocus } from './session';
+import { settingChange } from './consoleSettings';
 
 /** Returned from `activate`; used by the integration tests. */
 export interface BetteRApi {
@@ -233,25 +234,34 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
         }),
     );
 
-    // The console reads its settings when it starts (and the kernel
-    // startup.r_home), so a change needs a restart.
+    // R keeps running across a console change: the console's settings are its
+    // arguments, read when its terminal opens. Only the kernel's own (the R
+    // home, the binary paths) need a new R session, which loses the variables.
     context.subscriptions.push(
         vscode.workspace.onDidChangeConfiguration(async (e) => {
-            if (!e.affectsConfiguration('betteR.console')) {
-                return;
-            }
             const s = active;
-            const consoleRunning = s?.isRunning && s.terminal !== undefined && s.terminal.exitStatus === undefined;
-            const kernelSetting = s?.isRunning && e.affectsConfiguration('betteR.console.startup.r_home');
-            if (!consoleRunning && !kernelSetting) {
+            if (!s?.isRunning) {
                 return;
             }
-            const choice = await vscode.window.showInformationMessage('Restart the R console to apply.', 'Restart');
-            if (choice === 'Restart') {
-                // A failed start was already shown.
-                const restarted = await restart().catch(() => undefined);
-                if (consoleRunning) {
-                    restarted?.openConsole();
+            const arkOverride = !!vscode.workspace.getConfiguration('betteR').get<string>('arkPath');
+            const change = settingChange((k) => e.affectsConfiguration(k), arkOverride);
+            if (change === 'console') {
+                // Only a console that is open; a closed one reads them when it opens.
+                if (s.terminal !== undefined && s.terminal.exitStatus === undefined) {
+                    await s.reopenConsole();
+                }
+            } else if (change === 'session') {
+                const choice = await vscode.window.showInformationMessage(
+                    'Restart R to apply this setting. The restart ends the current R session and its variables.',
+                    'Restart R',
+                );
+                if (choice === 'Restart R') {
+                    const hadConsole = s.terminal !== undefined && s.terminal.exitStatus === undefined;
+                    // A failed start was already shown.
+                    const restarted = await restart().catch(() => undefined);
+                    if (hadConsole) {
+                        restarted?.openConsole();
+                    }
                 }
             }
         }),
