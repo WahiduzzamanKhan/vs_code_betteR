@@ -87,6 +87,9 @@ suite('betteR: shutting R down', () => {
             [
                 '#!/bin/sh',
                 'while [ $# -gt 0 ]; do [ "$1" = --log ] && log=$2; shift; done',
+                // Where the log went, so the test can delete it: it must not
+                // look like a real failure in CI's kernel logs.
+                `printf '%s' "$log" > '${fake}.log-path'`,
                 `printf '  t ERROR  Panic! In file '"'"'x'"'"' at line 55: Unsupported R version 4.1.2. Ark requires R >= 4.2.0\\nBacktrace:\\n' > "$log"`,
                 'exit 1',
                 '',
@@ -114,6 +117,16 @@ suite('betteR: shutting R down', () => {
             (vscode.window as { showWarningMessage: unknown }).showWarningMessage = showWarningMessage;
             await config.update('arkPath', undefined, vscode.ConfigurationTarget.Global);
             fs.rmSync(fake, { force: true });
+            try {
+                const log = fs.readFileSync(`${fake}.log-path`, 'utf8');
+                const dir = path.dirname(log);
+                if (path.basename(dir).startsWith('better-vscode-')) {
+                    fs.rmSync(dir, { recursive: true, force: true });
+                }
+            } catch {
+                // The stand-in never ran.
+            }
+            fs.rmSync(`${fake}.log-path`, { force: true });
         }
         await vscode.commands.executeCommand('betteR.restart');
         assert.strictEqual(await (await api.ready()).evaluate<number>('1 + 1'), 2, 'R starts again with the real kernel');
