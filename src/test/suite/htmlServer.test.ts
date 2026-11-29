@@ -107,7 +107,11 @@ suite('betteR HtmlServer: file names with escapes and non-ASCII characters', () 
         fs.rmSync(dir, { recursive: true, force: true });
     });
 
-    const names = ['plain.html', 'with space.html', '50%.html', '%41.html', '100%25.html', '日本語 ü.html', 'a#b?c.html'];
+    // `?` can't be in a Windows file name; `#` still exercises the fragment escape there.
+    const names = ['plain.html', 'with space.html', '50%.html', '%41.html', '100%25.html', '日本語 ü.html', 'a#b.html'];
+    if (process.platform !== 'win32') {
+        names.push('a#b?c.html');
+    }
 
     for (const name of names) {
         test(`serves ${JSON.stringify(name)} through its registered URL and its external form`, async () => {
