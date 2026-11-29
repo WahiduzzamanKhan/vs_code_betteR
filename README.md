@@ -161,6 +161,10 @@ All commands are in the Command Palette under **betteR**:
 | `betteR.openConsoleOnStart` | `true` | Open the R terminal when the session starts. |
 | `betteR.arkPath` | *(empty)* | Advanced: use a separate ark build instead of the one inside `better`. |
 
+#### Workspaces
+
+R, the language server and the R terminal all start in the first workspace folder that is on a file system (a `file:` folder); with several folders open the others are not used for that. With no such folder, they start in your home directory. Virtual workspaces (such as `vscode-vfs:`) aren't supported, and neither is Restricted Mode. `betteR.consolePath`, `betteR.arkPath` and `betteR.console.startup.r_home` can't be set by a workspace's `.vscode/settings.json`, only in your user (or remote/machine) settings.
+
 #### Console settings
 
 The `betteR.console.*` settings change how the R console behaves. They are the console's own settings from its `config.toml` (see the [betteR README](https://github.com/WahiduzzamanKhan/betteR#readme)), so one file can serve both a terminal outside VS Code and VS Code:

@@ -18,7 +18,7 @@ suite('betteR: installing the console', () => {
      * Runs `offerInstall` with the user clicking `click` on the error and
      * dismissing the follow-up; records what it did instead of doing it.
      */
-    async function offer(click: string | undefined, kind: 'install' | 'update' = 'install', tag?: string) {
+    async function offer(click: string | undefined, kind: 'install' | 'update' = 'install', tag?: string, beforeRun?: () => Promise<void>) {
         const shown: { error?: string[]; info?: string; terminal?: string; sent?: string; opened?: string } = {};
         const fakeTerminal = { show: () => undefined, sendText: (t: string) => (shown.sent = t) };
         await stub(vscode.window, 'showErrorMessage', (m: string, ...items: string[]) => {
@@ -36,7 +36,7 @@ suite('betteR: installing the console', () => {
                     stub(vscode.env, 'openExternal', (uri: vscode.Uri) => {
                         shown.opened = uri.toString(true);
                         return Promise.resolve(true);
-                    }, () => offerInstall('not installed', kind, () => Promise.resolve(tag))),
+                    }, () => offerInstall('not installed', kind, () => Promise.resolve(tag), beforeRun)),
                 ),
             ),
         );
@@ -86,5 +86,19 @@ suite('betteR: installing the console', () => {
         const shown = await offer('Instructions');
         assert.strictEqual(shown.opened, INSTALL_DOCS);
         assert.strictEqual(shown.terminal, undefined);
+    });
+
+    test('the running console is stopped before the installer runs, and only then', async () => {
+        const events: string[] = [];
+        const stop = () => {
+            events.push('stopped');
+            return Promise.resolve();
+        };
+        const shown = await offer('Update', 'update', undefined, stop);
+        assert.deepStrictEqual(events, ['stopped']);
+        assert.strictEqual(shown.sent, installCommand());
+        await offer('Copy Command', 'update', undefined, stop);
+        await offer(undefined, 'update', undefined, stop);
+        assert.deepStrictEqual(events, ['stopped'], 'copying the command or dismissing must not stop R');
     });
 });
