@@ -340,6 +340,21 @@ suite('betteR data explorer: data frames in an editor tab', () => {
         await waitFor('de_df explorer closed', () => panel.closed, (c) => !!c);
         await assert.rejects(panel.values(0, 0, 0, 0), /no longer available/);
     });
+
+    test('a data explorer opened without a target and closed with comm_close (a later protocol) works too', async () => {
+        const onMessage = (msg: object) => (session as unknown as { onIdeMessage(msg: object): void }).onIdeMessage(msg);
+        onMessage({ type: 'comm_open', comm_id: 'other-comm', target: 'positron.plot', data: { title: 'not a table' } });
+        assert.strictEqual(session.dataExplorers.byTitle('not a table'), undefined);
+        onMessage({ type: 'comm_open', comm_id: 'later-protocol', data: { title: 'later protocol' } });
+        const later = session.dataExplorers.byTitle('later protocol');
+        assert.ok(later, 'a comm_open without target opens a data explorer');
+        try {
+            onMessage({ type: 'comm_close', comm_id: 'later-protocol' });
+            assert.ok(later.closed, 'comm_close from the console marks the tab as closed');
+        } finally {
+            later.dispose();
+        }
+    });
 });
 
 suite('Data explorer: grid geometry', () => {
