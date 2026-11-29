@@ -181,6 +181,11 @@ function injectHead(html: string, extra: string): string {
     return head ? html.slice(0, head.index + head[0].length) + extra + html.slice(head.index + head[0].length) : extra + html;
 }
 
+/** A stand-in page for a request that failed, so the panel still hears which page the frame is on. */
+function errorPage(message: string, head: string): string {
+    return `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Page not available</title>${head}</head><body><h1>Page not available</h1><p>${message}</p></body></html>`;
+}
+
 /**
  * A localhost relay in front of another local server (ark's help proxy). It
  * keeps paths unchanged, so absolute links like `/doc/html/R.css` still work,
@@ -199,12 +204,37 @@ export class NavProxy implements vscode.Disposable {
         const origin = new URL(target);
         return new Promise((resolve, reject) => {
             const server = http.createServer((req, res) => {
+                // A page the frame is loading, as opposed to a stylesheet or image on it.
+                const isPage = ['iframe', 'document'].includes(String(req.headers['sec-fetch-dest']));
+                const failed = (status: number, message: string) => {
+                    if (res.headersSent) {
+                        res.destroy();
+                    } else if (isPage) {
+                        // ark answers failures with an empty page that reports nothing: show one that does.
+                        res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+                        res.end(errorPage(message, head()) + NAV_SCRIPT);
+                    } else {
+                        res.writeHead(status).end();
+                    }
+                };
                 const upstream = http.request(
                     { host: origin.hostname, port: origin.port, path: req.url, method: req.method, headers: { ...req.headers, host: origin.host } },
                     (up) => {
+                        // An upstream that dies mid-body would leave the frame waiting forever.
+                        up.on('close', () => {
+                            if (!up.complete) {
+                                res.destroy();
+                            }
+                        });
+                        const status = up.statusCode ?? 502;
                         const isHtml = /text\/html/i.test(String(up.headers['content-type'] ?? ''));
+                        if (!isHtml && status >= 400 && isPage) {
+                            up.resume();
+                            failed(status, `The help server answered ${status}.`);
+                            return;
+                        }
                         if (!isHtml) {
-                            res.writeHead(up.statusCode ?? 502, up.headers);
+                            res.writeHead(status, up.headers);
                             up.pipe(res);
                             return;
                         }
@@ -219,7 +249,8 @@ export class NavProxy implements vscode.Disposable {
                         });
                     },
                 );
-                upstream.on('error', () => res.writeHead(502).end());
+                upstream.on('error', () => failed(502, "Couldn't reach the help server."));
+                res.on('close', () => upstream.destroy());
                 req.pipe(upstream);
             });
             server.once('error', reject);
@@ -227,6 +258,12 @@ export class NavProxy implements vscode.Disposable {
                 resolve(new NavProxy(server, origin, (server.address() as { port: number }).port)),
             );
         });
+    }
+
+    /** The target server's own address for a URL the relay (or its external form) serves. */
+    unmap(url: string): string {
+        const u = new URL(url);
+        return `${this.target.origin}${u.pathname}${u.search}${u.hash}`;
     }
 
     /** The relay's address for a URL on the target server. */

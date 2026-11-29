@@ -3,8 +3,8 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
-import { externalUrl, FrameOrigins, HtmlServer, iframeCsp, isLocalUrl, withExternalOrigin } from '../../htmlServer';
-import { HelpPanel } from '../../help';
+import { externalUrl, FrameOrigins, HtmlServer, iframeCsp, isLocalUrl, NavProxy, withExternalOrigin } from '../../htmlServer';
+import { HelpPanel, themeHead } from '../../help';
 
 function get(url: string): Promise<{ status: number; body: string }> {
     return new Promise((resolve, reject) => {
@@ -177,6 +177,91 @@ suite('betteR help panel: reserved characters in a topic URL', () => {
         } finally {
             help.dispose();
             upstream.close();
+        }
+    });
+});
+
+suite('betteR help panel: relay and panel robustness', () => {
+    test('unmap gives the upstream address of a relayed page', async () => {
+        const proxy = await NavProxy.start('http://127.0.0.1:9');
+        try {
+            const mapped = proxy.map('http://127.0.0.1:9/library/base/html/mean.html?a=1#x');
+            assert.strictEqual(proxy.unmap(mapped), 'http://127.0.0.1:9/library/base/html/mean.html?a=1#x');
+        } finally {
+            proxy.dispose();
+        }
+    });
+
+    test('the injected scripts do nothing outside the panel, and links out go to the browser', () => {
+        const head = themeHead(undefined);
+        assert.ok(head.includes('if (parent === window) return;'));
+        assert.ok(head.includes('if (parent !== window) addEventListener("message"'));
+        assert.ok(head.includes('type: "betteR-open"'));
+    });
+
+    function upstreamServer(handler: http.RequestListener): Promise<{ server: http.Server; port: number }> {
+        const server = http.createServer(handler);
+        return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: (server.address() as { port: number }).port })));
+    }
+
+    function getWith(url: string, headers: http.OutgoingHttpHeaders): Promise<{ status: number; body: string } | 'aborted'> {
+        return new Promise((resolve) => {
+            http.get(url, { headers }, (res) => {
+                const chunks: Buffer[] = [];
+                res.on('data', (c: Buffer) => chunks.push(c));
+                res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+                res.on('aborted', () => resolve('aborted'));
+                res.on('error', () => resolve('aborted'));
+            }).on('error', () => resolve('aborted'));
+        });
+    }
+
+    test('a failing page request gets a page that reports in; subresources keep their status', async () => {
+        const { server, port } = await upstreamServer((_req, res) => res.writeHead(502).end());
+        const proxy = await NavProxy.start(`http://127.0.0.1:${port}`);
+        try {
+            const page = await getWith(proxy.map(`http://127.0.0.1:${port}/nope`), { 'sec-fetch-dest': 'iframe' });
+            assert.ok(page !== 'aborted' && page.status === 502 && page.body.includes('betteR-nav'), JSON.stringify(page));
+            const sub = await getWith(proxy.map(`http://127.0.0.1:${port}/nope.css`), { 'sec-fetch-dest': 'style' });
+            assert.deepStrictEqual(sub, { status: 502, body: '' });
+        } finally {
+            proxy.dispose();
+            server.close();
+        }
+    });
+
+    test('an upstream that dies mid-body ends the response instead of hanging', async () => {
+        for (const type of ['text/html', 'text/css']) {
+            const { server, port } = await upstreamServer((_req, res) => {
+                res.writeHead(200, { 'Content-Type': type, 'Content-Length': 1000 });
+                res.write('partial');
+                setTimeout(() => res.destroy(), 50);
+            });
+            const proxy = await NavProxy.start(`http://127.0.0.1:${port}`);
+            try {
+                const result = await Promise.race([
+                    getWith(proxy.map(`http://127.0.0.1:${port}/x`), {}),
+                    new Promise<string>((r) => setTimeout(() => r('hung'), 5000)),
+                ]);
+                assert.notStrictEqual(result, 'hung', type);
+            } finally {
+                proxy.dispose();
+                server.close();
+            }
+        }
+    });
+
+    test('concurrent show calls share one relay', async () => {
+        const { server, port } = await upstreamServer((_req, res) => res.writeHead(200, { 'Content-Type': 'text/html' }).end('<html></html>'));
+        const help = new HelpPanel();
+        try {
+            await Promise.all([help.show(`http://127.0.0.1:${port}/a`), help.show(`http://127.0.0.1:${port}/b`)]);
+            assert.deepStrictEqual(help.history.map((u) => new URL(u).pathname), ['/a', '/b']);
+            const relays = new Set(help.history.map((u) => new URL(u).port));
+            assert.strictEqual(relays.size, 1, 'one relay');
+        } finally {
+            help.dispose();
+            server.close();
         }
     });
 });
