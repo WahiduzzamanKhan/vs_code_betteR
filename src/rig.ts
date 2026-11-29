@@ -1,6 +1,7 @@
 import * as cp from 'child_process';
 import * as fs from 'fs';
-import * as path from 'path';
+import * as pathModule from 'path';
+const path = pathModule;
 import { findOnPath } from './binary';
 
 /** Where rig's install instructions live; offered when rig isn't installed. */
@@ -104,7 +105,9 @@ export function findRigVersion(versions: readonly RigVersion[], spec: string): R
  * `/opt/R/4.4.1`, with `R_HOME` in `lib/R`. The R launcher's location tells
  * which: `<home>/bin/R`.
  */
-export function rHomeCandidates(dir: string, binary = ''): string[] {
+export function rHomeCandidates(dir: string, binary = '', platform: NodeJS.Platform = process.platform): string[] {
+    // The target platform's path rules, whatever the host: a Windows path means nothing to `path.posix`.
+    const path = platform === 'win32' ? pathModule.win32 : pathModule.posix;
     const out: string[] = [];
     if (binary) {
         // `<home>/bin/R` (or `<home>/bin/x64/R.exe`).
@@ -124,7 +127,12 @@ export function rHomeCandidates(dir: string, binary = ''): string[] {
  * The first candidate that holds an R (`bin/R`, `bin/R.exe`), or `undefined`.
  * `isFile` is injected so this can be tested without installing anything.
  */
-export function pickRHome(candidates: readonly string[], isFile: (p: string) => boolean): string | undefined {
+export function pickRHome(
+    candidates: readonly string[],
+    isFile: (p: string) => boolean,
+    platform: NodeJS.Platform = process.platform,
+): string | undefined {
+    const path = platform === 'win32' ? pathModule.win32 : pathModule.posix;
     return candidates.find((c) => isFile(path.join(c, 'bin', 'R')) || isFile(path.join(c, 'bin', 'R.exe')));
 }
 
@@ -138,6 +146,19 @@ export function rHomeOf(v: RigVersion, isFile = isFileOnDisk): string | undefine
 /** The R home a folder the user picked stands for: the folder itself, or the R home inside it. */
 export function rHomeOfFolder(dir: string, isFile = isFileOnDisk): string | undefined {
     return pickRHome(rHomeCandidates(dir), isFile);
+}
+
+/**
+ * Whether two R homes are the same folder. R reports `C:/R/R-4.4.1` where rig
+ * says `C:\\R\\R-4.4.1`; Windows paths also ignore case and a trailing separator.
+ */
+export function sameRHome(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
+    const norm = (p: string) => {
+        const api = platform === 'win32' ? pathModule.win32 : pathModule.posix;
+        const n = api.resolve(p);
+        return platform === 'win32' ? n.toLowerCase() : n;
+    };
+    return norm(a) === norm(b);
 }
 
 /**

@@ -5,7 +5,7 @@ import { offerInstall } from './install';
 import { EnvironmentExplorer, EnvNode, rExpression } from './environment';
 import { Session, trackConsoleFocus } from './session';
 import { settingChange } from './consoleSettings';
-import { RIG_INSTALL_URL, RigVersion, rHomeOfFolder, rHomeOf, rigList } from './rig';
+import { RIG_INSTALL_URL, RigVersion, rHomeOfFolder, rHomeOf, rigList, sameRHome } from './rig';
 
 /** Returned from `activate`; used by the integration tests. */
 export interface BetteRApi {
@@ -155,7 +155,7 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
         const items: Item[] = [];
         for (const v of versions ?? []) {
             const home = rHomeOf(v);
-            const using = inUse !== undefined && home === inUse;
+            const using = inUse !== undefined && home !== undefined && sameRHome(home, inUse);
             items.push({
                 label: `${using ? '$(check) ' : ''}R ${v.version || v.name}`,
                 description: [v.name, v.default ? 'rig default' : '', using ? 'in use' : ''].filter(Boolean).join(', '),

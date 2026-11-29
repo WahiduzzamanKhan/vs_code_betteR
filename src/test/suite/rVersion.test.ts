@@ -2,6 +2,7 @@ import * as assert from 'assert';
 import * as cp from 'child_process';
 import * as vscode from 'vscode';
 import type { BetteRApi } from '../../extension';
+import { sameRHome } from '../../rig';
 import { extensionApi, waitFor } from './helpers';
 
 /** The R home of the R on PATH, or undefined if there is none (then the suite skips). */
@@ -51,10 +52,11 @@ suite('betteR: R version (betteR.rVersion)', () => {
         await config().update('rVersion', rHome, vscode.ConfigurationTarget.Workspace);
         await waitFor('the restart prompt', () => prompts.length, (n) => n > 0);
         assert.match(prompts[0], /Restart R/);
-        const session = await waitFor('the session on that R', () => api.ready(), (s) => s.selection?.rHome === rHome);
+        const session = await waitFor('the session on that R', () => api.ready(), (s) => !!s.selection && sameRHome(s.selection.rHome, rHome!));
         assert.ok(session.kernel.spawnargs.includes(`startup.r_home=${rHome}`), session.kernel.spawnargs.join(' '));
         const reported = await waitFor('R_HOME in R', () => session.evaluate<string[]>('Sys.getenv("R_HOME")'), (v) => !!v);
-        assert.strictEqual([reported].flat()[0], rHome);
+        // R reports forward slashes on Windows.
+        assert.ok(sameRHome([reported].flat()[0], rHome!), `${reported} vs ${rHome}`);
         assert.ok(await session.rVersion, 'the status bar needs the version');
     });
 

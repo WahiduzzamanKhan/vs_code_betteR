@@ -1,5 +1,4 @@
 import * as assert from 'assert';
-import * as path from 'path';
 import {
     findRigVersion,
     parseRVersionOutput,
@@ -7,6 +6,7 @@ import {
     pickRHome,
     rEnvironment,
     rHomeCandidates,
+    sameRHome,
     resolveRVersion,
 } from '../../rig';
 
@@ -55,19 +55,34 @@ suite('betteR: rig', () => {
     test('works out R_HOME from rig paths on each platform', () => {
         const has = (files: string[]) => (p: string) => files.includes(p);
         const [mac] = parseRigList(MAC);
-        assert.strictEqual(pickRHome(rHomeCandidates(mac.path, mac.binary), has([`${mac.path}/Resources/bin/R`])), `${mac.path}/Resources`);
+        assert.strictEqual(
+            pickRHome(rHomeCandidates(mac.path, mac.binary, 'darwin'), has([`${mac.path}/Resources/bin/R`]), 'darwin'),
+            `${mac.path}/Resources`,
+        );
         const [, linux] = parseRigList(LINUX);
-        assert.strictEqual(pickRHome(rHomeCandidates(linux.path, linux.binary), has(['/opt/R/4.4.1/lib/R/bin/R'])), '/opt/R/4.4.1/lib/R');
+        assert.strictEqual(
+            pickRHome(rHomeCandidates(linux.path, linux.binary, 'linux'), has(['/opt/R/4.4.1/lib/R/bin/R']), 'linux'),
+            '/opt/R/4.4.1/lib/R',
+        );
         const [win] = parseRigList(WINDOWS);
-        const winHome = win.path;
-        assert.strictEqual(pickRHome(rHomeCandidates(win.path, win.binary), (p) => p.endsWith('bin\\R.exe') || p.endsWith('bin/R.exe')), winHome);
-        assert.strictEqual(pickRHome(['/gone'], () => false), undefined);
+        assert.strictEqual(
+            pickRHome(rHomeCandidates(win.path, win.binary, 'win32'), has(['C:\\Program Files\\R\\R-4.4.1\\bin\\R.exe']), 'win32'),
+            'C:\\Program Files\\R\\R-4.4.1',
+        );
+        assert.strictEqual(pickRHome(['/gone'], () => false, 'linux'), undefined);
+    });
+
+    test('compares R homes the way the platform does', () => {
+        assert.ok(sameRHome('C:/R/R-4.4.1', 'C:\\R\\R-4.4.1', 'win32'));
+        assert.ok(sameRHome('c:\\r\\R-4.4.1\\', 'C:\\R\\R-4.4.1', 'win32'));
+        assert.ok(!sameRHome('/opt/R/4.4.1/lib/R', '/opt/R/4.3.3/lib/R', 'linux'));
+        assert.ok(!sameRHome('/opt/r', '/opt/R', 'linux'));
     });
 
     test('puts R_HOME and its bin first on PATH', () => {
         const posix = rEnvironment('/opt/R/4.4.1/lib/R', { PATH: '/usr/bin', HOME: '/h' }, 'linux');
         assert.strictEqual(posix.R_HOME, '/opt/R/4.4.1/lib/R');
-        assert.strictEqual(posix.PATH, `/opt/R/4.4.1/lib/R/bin${path.delimiter}/usr/bin`);
+        assert.strictEqual(posix.PATH, '/opt/R/4.4.1/lib/R/bin:/usr/bin');
         assert.strictEqual(posix.HOME, '/h');
         const win = rEnvironment('C:\\Program Files\\R\\R-4.4.1', { Path: 'C:\\Windows' }, 'win32', (p) => p.endsWith('x64'));
         assert.strictEqual(win.Path, 'C:\\Program Files\\R\\R-4.4.1\\bin\\x64;C:\\Program Files\\R\\R-4.4.1\\bin;C:\\Windows');
