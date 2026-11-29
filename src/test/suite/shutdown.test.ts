@@ -90,7 +90,7 @@ suite('betteR: shutting R down', () => {
                 // Where the log went, so the test can delete it: it must not
                 // look like a real failure in CI's kernel logs.
                 `printf '%s' "$log" > '${fake}.log-path'`,
-                `printf '  t ERROR  Panic! In file '"'"'x'"'"' at line 55: Unsupported R version 4.1.2. Ark requires R >= 4.2.0\\nBacktrace:\\n' > "$log"`,
+                `printf '  2026-11-21T09:49:01.429974Z ERROR  Panic! In file '"'"'x'"'"' at line 55: Unsupported R version 4.1.2. Ark requires R >= 4.2.0\\nBacktrace:\\n' > "$log"`,
                 'exit 1',
                 '',
             ].join('\n'),

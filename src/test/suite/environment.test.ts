@@ -87,8 +87,10 @@ suite('betteR environment explorer: the live session in the side bar', () => {
             // Matching objects still expand in full.
             const beta = varNamed(envRoots(), 'flt_beta')!;
             assert.strictEqual(((await explorer.environment.getChildren(beta)) as EnvNode[]).length, 1);
-            // New objects are filtered as they arrive.
-            session.execute('flt_gamma <- 3; other_new <- 4');
+            // New objects are filtered as they arrive. One top-level
+            // expression, so both come in the same update from ark: the
+            // console runs `a; b` as two requests, each with its own update.
+            session.execute('{ flt_gamma <- 3; other_new <- 4 }');
             await waitFor('flt_gamma listed', () => varNamed(envRoots(), 'flt_gamma'), (n) => !!n);
             assert.ok(!varNamed(envRoots(), 'other_new'));
         } finally {
