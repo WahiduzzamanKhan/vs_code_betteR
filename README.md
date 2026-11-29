@@ -133,7 +133,7 @@ Right-click an object to **Print in Console**, **Show Structure (str)** or **Cop
 - **Sort:** click a column header to sort ascending, again for descending, and a third time to clear. Shift-click adds more sort columns. **Clear Sort** restores the original order.
 - **Filter:** **+ Filter**, or the ⏷ button on a column header, adds a row filter. Number and date columns offer comparisons, *between* and *is NA*. Text columns offer *contains*, *starts with*, regex and more. Filters appear as chips above the grid; click ✕ to remove one. Invalid filters, such as text compared with a number column, are shown in red.
 - **Search:** the search box keeps rows where any cell contains the text.
-- **Copy:** select cells by clicking and dragging or with Shift+arrow keys. Click a row name to select whole rows, Cmd/Ctrl-click a header to select a column, or press Cmd/Ctrl+A for everything. Then press **Cmd/Ctrl+C** or **Copy** for tab-separated text (pastes into spreadsheets), or **Copy as CSV**. Multi-cell copies include the column names.
+- **Copy:** select cells by clicking and dragging or with Shift+arrow keys. Click a row name to select whole rows, Cmd/Ctrl-click a header to select a column, or press Cmd/Ctrl+A for everything. Then press **Cmd/Ctrl+C** or **Copy** for tab-separated text (pastes into spreadsheets), or **Copy as CSV**. Multi-cell copies include the column names. A copy of more than 1,000,000 cells asks first and copies only the first rows that fit; for the whole table use `write.csv()` or the clipboard package from the console.
 
 The tab updates when the data frame changes, and says so if it's removed. Sorting and filtering only affect the view, never your data.
 

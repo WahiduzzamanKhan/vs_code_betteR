@@ -7,6 +7,13 @@ export interface DataExplorerHost {
     close(commId: string): void;
 }
 
+/**
+ * Most cells (rows x columns) one copy asks R for. At 1,000,000 cells the
+ * text is roughly 5-20 MB and R formats it in a second or two, well inside the
+ * 60 s request timeout; a few million rows would block R and flood the channel.
+ */
+export const MAX_COPY_CELLS = 1_000_000;
+
 export interface ColumnSchema {
     column_name: string;
     column_index: number;
@@ -281,7 +288,26 @@ export class DataExplorerPanel {
         return result.data;
     }
 
+    /** Most cells one copy sends to R; tests lower it. */
+    copyCellLimit = MAX_COPY_CELLS;
+
     async copy(range: CellRange, format: 'tsv' | 'csv'): Promise<void> {
+        const total = (range.r1 - range.r0 + 1) * (range.c1 - range.c0 + 1);
+        if (total > this.copyCellLimit) {
+            const cols = range.c1 - range.c0 + 1;
+            const keep = Math.max(1, Math.floor(this.copyCellLimit / cols));
+            const label = `Copy the first ${keep.toLocaleString()} row${keep === 1 ? '' : 's'}`;
+            const choice = await vscode.window.showWarningMessage(
+                `The selection has ${total.toLocaleString()} cells, too many to copy at once (R would be blocked while it formats them). ` +
+                    'To get all of it, write it to a file with write.csv() or copy it with the clipboard package from the console.',
+                { modal: true },
+                label,
+            );
+            if (choice !== label) {
+                return;
+            }
+            range = { ...range, r1: range.r0 + keep - 1 };
+        }
         await vscode.env.clipboard.writeText(await this.export(range, format));
         const rows = range.r1 - range.r0 + 1;
         const cols = range.c1 - range.c0 + 1;
@@ -594,7 +620,7 @@ function html(): string {
   }
 
   function range() {
-    if (!anchor || !focus || !st) return null;
+    if (!anchor || !focus || !st || !st.numRows || !st.numCols) return null;
     if (selKind === 'all') return { r0: 0, r1: st.numRows - 1, c0: 0, c1: st.numCols - 1 };
     const r = { r0: Math.min(anchor.r, focus.r), r1: Math.max(anchor.r, focus.r), c0: Math.min(anchor.c, focus.c), c1: Math.max(anchor.c, focus.c) };
     if (selKind === 'cols') { r.r0 = 0; r.r1 = st.numRows - 1; }

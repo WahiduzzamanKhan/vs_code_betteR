@@ -2,7 +2,7 @@ import * as assert from 'assert';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import type { BetteRApi } from '../../extension';
-import { canvasRowsHeight, rowHeight, rowsTop, scrollTopFor, type DataExplorerPanel } from '../../dataExplorer';
+import { MAX_COPY_CELLS, canvasRowsHeight, rowHeight, rowsTop, scrollTopFor, type DataExplorerPanel } from '../../dataExplorer';
 import type { EnvironmentExplorer, EnvNode } from '../../environment';
 import type { Session } from '../../session';
 
@@ -99,6 +99,41 @@ suite('betteR data explorer: data frames in an editor tab', () => {
         assert.strictEqual(await panel.export({ r0: 1, r1: 1, c0: 1, c1: 1 }, 'csv'), 'item2');
         await panel.copy({ r0: 0, r1: 1, c0: 0, c1: 0 }, 'csv');
         assert.strictEqual(await vscode.env.clipboard.readText(), 'id\n1\n2');
+    });
+
+    test('a copy above the cell limit asks first, and copies only the first rows if told to', async function () {
+        // Replaces a vscode.window function, which only reaches an extension
+        // loaded from this repo (see BETTER_TEST_EXTENSION in runTest.ts).
+        if (process.env.BETTER_TEST_EXTENSION) {
+            this.skip();
+        }
+        const ask = vscode.window.showWarningMessage;
+        const asked: unknown[][] = [];
+        let answer: string | undefined;
+        (vscode.window as { showWarningMessage: unknown }).showWarningMessage = async (...args: unknown[]) => {
+            asked.push(args);
+            return answer ?? undefined;
+        };
+        panel.copyCellLimit = 6;
+        try {
+            await vscode.env.clipboard.writeText('untouched');
+            const all = { r0: 0, r1: 249, c0: 0, c1: 2 };
+            await panel.copy(all, 'csv');
+            assert.strictEqual(asked.length, 1);
+            assert.ok(String(asked[0][0]).includes('write.csv()'));
+            assert.strictEqual(await vscode.env.clipboard.readText(), 'untouched', 'cancel copies nothing');
+
+            answer = 'Copy the first 2 rows';
+            await panel.copy(all, 'csv');
+            assert.strictEqual(await vscode.env.clipboard.readText(), 'id,name,score\n1,item1,\n2,item2,0.5');
+
+            asked.length = 0;
+            await panel.copy({ r0: 0, r1: 1, c0: 0, c1: 2 }, 'csv');
+            assert.strictEqual(asked.length, 0, 'a copy at the limit does not ask');
+        } finally {
+            panel.copyCellLimit = MAX_COPY_CELLS;
+            (vscode.window as { showWarningMessage: unknown }).showWarningMessage = ask;
+        }
     });
 
     test('the tab follows changes to the variable, and View() again reuses it', async () => {
