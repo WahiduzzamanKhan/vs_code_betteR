@@ -21,6 +21,9 @@ async function waitFor<T>(what: string, probe: () => T | Promise<T>, ok: (v: T) 
 
 /** Everything the console terminal shows, including scrollback. */
 async function consoleText(session: Session): Promise<string> {
+    // Copying an empty terminal leaves the clipboard as it was, and text from
+    // an earlier run (the banner) must not pass for this terminal's.
+    await vscode.env.clipboard.writeText('');
     session.terminal!.show(false);
     await vscode.commands.executeCommand('workbench.action.terminal.selectAll');
     await vscode.commands.executeCommand('workbench.action.terminal.copySelection');
