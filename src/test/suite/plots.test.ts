@@ -20,6 +20,27 @@ async function waitFor<T>(what: string, probe: () => T | Promise<T>, ok: (v: T) 
     assert.fail(`timed out waiting for ${what}; last value: ${JSON.stringify(last)?.slice(0, 300)}`);
 }
 
+/**
+ * Waits until R has run all code sent so far. The console runs code in order
+ * and passes on each run's plots before the next run's variables update, so
+ * no earlier plot can arrive after this.
+ */
+async function settled(session: Session): Promise<void> {
+    const name = `plots_settled_${Date.now()}`;
+    const done = new Promise<void>((resolve) => {
+        const sub = session.onVariablesEvent(({ method, params }) => {
+            const assigned = method === 'update' ? (params as { assigned?: { display_name: string }[] }).assigned : undefined;
+            if (assigned?.some((v) => v.display_name === name)) {
+                sub.dispose();
+                resolve();
+            }
+        });
+    });
+    session.execute(`${name} <- TRUE`);
+    await done;
+    session.execute(`rm(${name})`);
+}
+
 /** Pixel size of a base64 PNG, from its IHDR chunk. */
 function pngSize(base64: string): { width: number; height: number } {
     const png = Buffer.from(base64, 'base64');
@@ -137,9 +158,11 @@ suite('betteR plots: R graphics in a VS Code pane, no httpgd', () => {
     });
 
     test('Clear removes every plot and frees them all', async () => {
+        const before = session.plots.plots.length;
         session.execute('plot(1:5)');
         session.execute('barplot(1:3)');
-        await waitFor('plots to clear', () => session.plots.plots.length, (n) => n >= 2);
+        // Both, or the second would arrive after the clear and count as new.
+        await waitFor('plots to clear', () => session.plots.plots.length, (n) => n === before + 2);
         const ids = session.plots.plots.map((p) => p.commId);
         session.plots.clear();
         assert.strictEqual(session.plots.plots.length, 0);
@@ -153,6 +176,8 @@ suite('betteR plots: R graphics in a VS Code pane, no httpgd', () => {
     });
 
     test('removing an earlier plot keeps the same plot selected', async () => {
+        // A plot still on its way from an earlier test would land after the clear.
+        await settled(session);
         session.plots.clear();
         session.execute('plot(1:3)');
         session.execute('plot(1:4)');
