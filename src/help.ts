@@ -1,6 +1,6 @@
 import * as crypto from 'crypto';
 import * as vscode from 'vscode';
-import { iframeCsp, NavProxy } from './htmlServer';
+import { externalUrl, FrameOrigins, iframeCsp, NavProxy } from './htmlServer';
 
 /** VS Code theme variables the help page uses; the panel reads their current values. */
 const THEME_VARS = [
@@ -307,6 +307,15 @@ export function themeHead(theme: HelpTheme | undefined): string {
     return head;
 }
 
+/** The URL in the form `URL` and the browser's `location.href` write it, so equal addresses compare equal. */
+function normalizeUrl(url: string): string {
+    try {
+        return new URL(url).href;
+    } catch {
+        return url;
+    }
+}
+
 /**
  * The "R Help" panel: R's HTML help (`?topic`, `help()`, `??search`, package
  * indexes) from ark's help server, with Back/Forward across both requested
@@ -320,6 +329,7 @@ export class HelpPanel implements vscode.Disposable {
     theme: HelpTheme | undefined;
     private proxy: NavProxy | undefined;
     private panel: vscode.WebviewPanel | undefined;
+    private readonly frames = new FrameOrigins();
     /** Navigation started by Back/Forward, so the next report isn't a new entry. */
     private traversing = false;
 
@@ -338,8 +348,12 @@ export class HelpPanel implements vscode.Disposable {
             this.proxy?.dispose();
             this.proxy = await NavProxy.start(origin, () => themeHead(this.theme));
         }
-        const mapped = (await vscode.env.asExternalUri(vscode.Uri.parse(this.proxy.map(url)))).toString(true);
+        const mapped = await externalUrl(this.proxy.map(url));
         this.push(mapped);
+        if (this.frames.add(mapped) && this.panel) {
+            // The page reloads under the new policy and reports ready again.
+            this.panel.webview.html = this.html();
+        }
         // A new panel loads the page once it reports ready (after its theme).
         if (this.open()) {
             this.post(true);
@@ -363,6 +377,8 @@ export class HelpPanel implements vscode.Disposable {
     }
 
     private push(url: string): void {
+        // The iframe reports its address in the browser's normalized form.
+        url = normalizeUrl(url);
         if (this.current === url) {
             return;
         }
@@ -446,7 +462,7 @@ export class HelpPanel implements vscode.Disposable {
         const nonce = crypto.randomBytes(16).toString('base64');
         return `<!DOCTYPE html>
 <html><head><meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="${iframeCsp(nonce)}">
+<meta http-equiv="Content-Security-Policy" content="${iframeCsp(nonce, this.frames)}">
 <style>
   html, body { height: 100%; margin: 0; overflow: hidden; color: var(--vscode-foreground); font-family: var(--vscode-font-family); }
   body { display: flex; flex-direction: column; }

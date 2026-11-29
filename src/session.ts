@@ -14,7 +14,7 @@ import { IdeChannel, IdeMessage } from './ide';
 import { offerInstall } from './install';
 import { DataExplorers } from './dataExplorer';
 import { HelpPanel } from './help';
-import { HtmlServer, isLocalUrl } from './htmlServer';
+import { externalUrl, HtmlServer, isLocalUrl } from './htmlServer';
 import { PlotImage, PlotsPanel } from './plots';
 import { ViewerPanel } from './viewer';
 
@@ -473,7 +473,7 @@ export class Session implements vscode.Disposable {
      * output. Plot-like widgets join the plot history; the rest go to the Viewer.
      */
     private async showHtmlFile(params: { path: string; title: string; destination: string }): Promise<void> {
-        const url = (await vscode.env.asExternalUri(vscode.Uri.parse(this.htmlServer.register(params.path)))).toString(true);
+        const url = await externalUrl(this.htmlServer.register(params.path));
         if (params.destination === 'plot') {
             this.plots.onHtml(url, params.title);
         } else {
@@ -484,7 +484,7 @@ export class Session implements vscode.Disposable {
     /** A URL from R (`browseURL()`, Shiny): local apps in the Viewer, the rest in the browser. */
     private async showUrl(url: string): Promise<void> {
         if (isLocalUrl(url)) {
-            const external = (await vscode.env.asExternalUri(vscode.Uri.parse(url))).toString(true);
+            const external = await externalUrl(url);
             this.viewer.show(external, new URL(url).host);
         } else {
             await vscode.env.openExternal(vscode.Uri.parse(url));
