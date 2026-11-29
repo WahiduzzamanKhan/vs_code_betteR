@@ -9,16 +9,28 @@ import { LanguageClient, LanguageClientOptions, ServerOptions, State } from 'vsc
 import { executableName, existingFile, findInstalled, findOnPath } from './binary';
 import { failureReasonIn } from './arkLog';
 import { ConsoleNeeded, checkConsoleVersion } from './compat';
-import { consoleArgs, kernelArgs as kernelSetArgs, userConsoleSettings } from './consoleSettings';
+import { ConsoleSettingValues, consoleArgs, kernelArgs as kernelSetArgs, userConsoleSettings } from './consoleSettings';
 import { IdeChannel, IdeMessage } from './ide';
 import { offerInstall } from './install';
 import { DataExplorers } from './dataExplorer';
 import { HelpPanel } from './help';
 import { externalUrl, HtmlServer, isLocalUrl } from './htmlServer';
 import { PlotImage, PlotsPanel } from './plots';
+import { RSelection, detectRVersion, rEnvironment, resolveRVersion } from './rig';
 import { ViewerPanel } from './viewer';
 
 const CONSOLE_NAME = 'R';
+
+/** Just the R-related variables of an environment (`R_HOME` and PATH, whatever its case: `Path` on Windows). */
+function rVariables(env: NodeJS.ProcessEnv | undefined): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(env ?? {})) {
+        if (v !== undefined && (k === 'R_HOME' || k.toLowerCase() === 'path')) {
+            out[k] = v;
+        }
+    }
+    return out;
+}
 
 function freePort(): Promise<number> {
     return new Promise((resolve, reject) => {
@@ -195,6 +207,9 @@ export class Session implements vscode.Disposable {
     stderrTail: () => string = () => '';
     private readonly disposables: vscode.Disposable[] = [];
 
+    /** The R version running, e.g. `4.4.1`, once known; resolves `undefined` if it can't be told. */
+    readonly rVersion: Promise<string | undefined>;
+
     private constructor(
         readonly kernel: cp.ChildProcess,
         readonly connectionFile: string,
@@ -206,7 +221,14 @@ export class Session implements vscode.Disposable {
         readonly ide: IdeChannel,
         readonly htmlServer: HtmlServer,
         private readonly output: vscode.LogOutputChannel,
+        /** The R chosen with `betteR.rVersion`; `undefined` when R comes from `R_HOME` or PATH. */
+        readonly selection?: RSelection,
+        /** The `betteR.console.*` values this session started with (its R home included). */
+        startSettings: ConsoleSettingValues = {},
+        /** The environment of the kernel, which the console gets too. */
+        private readonly rEnv?: NodeJS.ProcessEnv,
     ) {
+        this.rVersion = selection?.version ? Promise.resolve(selection.version) : detectRVersion(selection?.rHome ?? (typeof startSettings['startup.r_home'] === 'string' ? startSettings['startup.r_home'] : undefined));
         // Backstop for an extension host that exits without deactivating us:
         // never leave an orphaned R process behind.
         process.on('exit', this.killOnHostExit);
@@ -317,8 +339,19 @@ export class Session implements vscode.Disposable {
             htmlServer = await HtmlServer.start();
 
             const cwd = sessionCwd(vscode.workspace.workspaceFolders);
+            // The R chosen with `betteR.rVersion` (a rig name or a path), if any. It
+            // takes over `startup.r_home`: the one setting that says which R to run.
+            const selection = await resolveRVersion(vscode.workspace.getConfiguration('betteR').get<string>('rVersion') ?? '');
+            const settings = userConsoleSettings();
+            if (selection) {
+                settings['startup.r_home'] = selection.rHome;
+            }
+            const env = selection ? rEnvironment(selection.rHome) : undefined;
             // The kernel's half of the `betteR.console.*` settings (startup.r_home).
-            const kernelSettings = kernelSetArgs(userConsoleSettings(), Boolean(arkOverride));
+            const kernelSettings = kernelSetArgs(settings, Boolean(arkOverride));
+            if (selection) {
+                output.appendLine(`R: ${selection.name ?? selection.rHome}${selection.version ? ` (${selection.version})` : ''}, R_HOME=${selection.rHome}`);
+            }
             output.appendLine(`Starting R kernel: ${[kernelCommand, ...kernelArgs, ...kernelSettings].join(' ')}`);
             output.appendLine(`Connection file: ${connectionFile}`);
             const kernel = cp.spawn(
@@ -335,7 +368,7 @@ export class Session implements vscode.Disposable {
                     logFile,
                     ...kernelSettings,
                 ],
-                { cwd, stdio: ['ignore', 'ignore', 'pipe'] },
+                { cwd, stdio: ['ignore', 'ignore', 'pipe'], ...(env && { env }) },
             );
 
             let stderrTail = '';
@@ -352,7 +385,7 @@ export class Session implements vscode.Disposable {
             const serverOptions: ServerOptions = {
                 command: consolePath,
                 args: ['--lsp-stdio', '--connection-file', connectionFile],
-                options: { cwd },
+                options: { cwd, ...(env && { env }) },
             };
             const clientOptions: LanguageClientOptions = {
                 documentSelector: [
@@ -367,7 +400,7 @@ export class Session implements vscode.Disposable {
                 },
             };
             const client = new LanguageClient('betteR', 'betteR (ark)', serverOptions, clientOptions);
-            session = new Session(kernel, connectionFile, logFile, dir, consolePath, cwd, client, ide, htmlServer, output);
+            session = new Session(kernel, connectionFile, logFile, dir, consolePath, cwd, client, ide, htmlServer, output, selection, settings, env);
             session.stderrTail = () => stderrTail;
             const started = session;
 
@@ -777,10 +810,10 @@ export class Session implements vscode.Disposable {
                     '--ide',
                     String(this.ide.port),
                     // Read now, so a console reopened after a settings change gets them.
-                    ...consoleArgs(userConsoleSettings()),
+                    ...consoleArgs({ ...userConsoleSettings(), ...(this.selection && { 'startup.r_home': this.selection.rHome }) }),
                 ],
                 // In the environment, not argv: other users can see process arguments.
-                env: { BETTER_IDE_TOKEN: this.ide.token },
+                env: { ...rVariables(this.rEnv), BETTER_IDE_TOKEN: this.ide.token },
                 cwd: this.cwd,
                 iconPath: new vscode.ThemeIcon('terminal'),
                 // Its connection file, port and token are good for this session only.
