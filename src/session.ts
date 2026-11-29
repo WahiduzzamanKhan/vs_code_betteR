@@ -819,6 +819,10 @@ export class Session implements vscode.Disposable {
             });
             this.closeTerminal();
             await closed;
+            // The old console's socket lingers until its process is gone; a
+            // message sent to it (a Run Selection, an evaluate) would be lost.
+            // Queue messages for the new console instead.
+            this.ide.detachConsole();
         }
         if (!this.disposed) {
             this.openConsole();

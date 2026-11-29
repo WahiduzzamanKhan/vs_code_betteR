@@ -139,6 +139,16 @@ export class IdeChannel implements vscode.Disposable {
         }
     }
 
+    /**
+     * Drops the console's connection. For a console that was closed: its
+     * socket stays open until the console process is gone, and a message
+     * written then is lost. After this, messages wait for the next console.
+     */
+    detachConsole(): void {
+        this.socket?.destroy();
+        this.socket = undefined;
+    }
+
     send(message: IdeMessage): void {
         const line = JSON.stringify(message) + '\n';
         if (this.socket) {
