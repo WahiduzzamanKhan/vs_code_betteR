@@ -1,9 +1,10 @@
 import * as assert from 'assert';
 import * as vscode from 'vscode';
+import { EXTENSION_ID } from './helpers';
 
 suite('Contributed commands', () => {
     test('every command in package.json is registered', async () => {
-        const ext = vscode.extensions.getExtension('better.better-vscode')!;
+        const ext = vscode.extensions.getExtension(EXTENSION_ID)!;
         await ext.activate();
         const contributed: string[] = ext.packageJSON.contributes.commands.map((c: { command: string }) => c.command);
         assert.ok(contributed.length > 0);

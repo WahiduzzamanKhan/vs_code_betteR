@@ -1,19 +1,7 @@
 import * as assert from 'assert';
 import * as vscode from 'vscode';
 import { INSTALL_DOCS, installCommand, newestInMinorLine, offerInstall } from '../../install';
-
-type Stubbed = Record<string, unknown>;
-
-/** Replaces `obj[name]` with `fake` while `fn` runs. */
-async function stub<T>(obj: object, name: string, fake: unknown, fn: () => Promise<T>): Promise<T> {
-    const real = (obj as Stubbed)[name];
-    (obj as Stubbed)[name] = fake;
-    try {
-        return await fn();
-    } finally {
-        (obj as Stubbed)[name] = real;
-    }
-}
+import { stub } from './helpers';
 
 suite('betteR: installing the console', () => {
     test('the install command runs the release install script for the OS', () => {

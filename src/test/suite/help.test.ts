@@ -1,23 +1,8 @@
 import * as assert from 'assert';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import type { BetteRApi } from '../../extension';
 import type { Session } from '../../session';
-
-const workspace = () => vscode.workspace.workspaceFolders![0].uri.fsPath;
-
-async function waitFor<T>(what: string, probe: () => T | Promise<T>, ok: (v: T) => boolean, ms = 30_000): Promise<T> {
-    const deadline = Date.now() + ms;
-    let last: T | undefined;
-    while (Date.now() < deadline) {
-        last = await probe();
-        if (ok(last)) {
-            return last;
-        }
-        await new Promise((r) => setTimeout(r, 200));
-    }
-    assert.fail(`timed out waiting for ${what}; last value: ${JSON.stringify(last)?.slice(0, 300)}`);
-}
+import { activateSession, waitFor, workspace } from './helpers';
 
 suite('betteR help: R documentation in an R Help panel', () => {
     let session: Session;
@@ -25,8 +10,7 @@ suite('betteR help: R documentation in an R Help panel', () => {
     suiteSetup(async () => {
         const doc = await vscode.workspace.openTextDocument(path.join(workspace(), 'analysis.R'));
         await vscode.window.showTextDocument(doc);
-        const ext = vscode.extensions.getExtension<BetteRApi>('better.better-vscode')!;
-        session = await (await ext.activate()).ready();
+        session = await activateSession();
     });
 
     test('?topic typed in the console opens the help page in VS Code', async () => {

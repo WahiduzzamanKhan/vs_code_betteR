@@ -3,36 +3,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import type { BetteRApi } from '../../extension';
 import type { Session } from '../../session';
-
-const workspace = () => vscode.workspace.workspaceFolders![0].uri.fsPath;
-
-async function waitFor<T>(what: string, probe: () => T | Promise<T>, ok: (v: T) => boolean, ms = 30_000): Promise<T> {
-    const deadline = Date.now() + ms;
-    let last: T | undefined;
-    while (Date.now() < deadline) {
-        last = await probe();
-        if (ok(last)) {
-            return last;
-        }
-        await new Promise((r) => setTimeout(r, 300));
-    }
-    assert.fail(`timed out waiting for ${what}; last value: ${JSON.stringify(last)?.slice(-600)}`);
-}
-
-/**
- * Everything the console terminal shows, including scrollback. Fails if the
- * console has exited, e.g. a `better` without `--set` ("unknown argument").
- */
-async function consoleText(session: Session, terminal = session.terminal): Promise<string> {
-    if (!terminal || terminal.exitStatus || terminal !== session.terminal) {
-        assert.fail(`the console exited (code ${terminal?.exitStatus?.code}); does this better support --set?`);
-    }
-    terminal.show(false);
-    await vscode.commands.executeCommand('workbench.action.terminal.selectAll');
-    await vscode.commands.executeCommand('workbench.action.terminal.copySelection');
-    await vscode.commands.executeCommand('workbench.action.terminal.clearSelection');
-    return vscode.env.clipboard.readText();
-}
+import { consoleText, extensionApi, waitFor, workspace } from './helpers';
 
 /** The `--set` values the console terminal was started with. */
 function terminalSets(session: Session): string[] {
@@ -65,7 +36,7 @@ suite('betteR: console settings from VS Code', () => {
         }
         const doc = await vscode.workspace.openTextDocument(path.join(workspace(), 'analysis.R'));
         await vscode.window.showTextDocument(doc);
-        api = await vscode.extensions.getExtension<BetteRApi>('better.better-vscode')!.activate();
+        api = await extensionApi();
         session = await api.ready();
         (vscode.window as { showInformationMessage: unknown }).showInformationMessage = (message: string) => {
             prompts.push(message);
@@ -116,8 +87,10 @@ suite('betteR: console settings from VS Code', () => {
         // With editing.newline = alt_enter, the extension's ESC CR still inserts a newline (--ide mode).
         terminal.sendText('70000 + 4', false);
         await vscode.commands.executeCommand('workbench.action.terminal.sendSequence', { text: '\u001b\r' });
-        await new Promise((r) => setTimeout(r, 1500));
-        assert.doesNotMatch(await consoleText(session, terminal), /\[1\] 70004/, 'ESC CR ran the line');
+        // The continuation prompt shows the newline was taken; only then does
+        // "the line didn't run" mean something.
+        const pending = await waitFor('the continuation prompt', () => consoleText(session, terminal), (t) => /^\+ /m.test(t));
+        assert.doesNotMatch(pending, /\[1\] 70004/, 'ESC CR ran the line');
         terminal.sendText('80000 + 5\r', false);
         await waitFor('both lines to run', () => consoleText(session, terminal), (t) => /\[1\] 70004[\s\S]*\[1\] 80005/.test(t));
         assert.strictEqual(await session.evaluate<number>('1 + 1'), 2);

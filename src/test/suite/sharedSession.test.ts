@@ -4,11 +4,9 @@ import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import type { BetteRApi } from '../../extension';
 import type { Session } from '../../session';
 import { PROTOCOL } from '../../compat';
-
-const workspace = () => vscode.workspace.workspaceFolders![0].uri.fsPath;
+import { activateSession, waitFor as poll, workspace } from './helpers';
 
 function installedPackages(): string {
     return cp.execFileSync('Rscript', ['-e', 'cat(sort(rownames(installed.packages())), sep = "\\n")'], {
@@ -44,18 +42,8 @@ async function completionLabels(uri: vscode.Uri, pos: vscode.Position): Promise<
     return list.items.map((i) => (typeof i.label === 'string' ? i.label : i.label.label));
 }
 
-async function waitFor<T>(what: string, probe: () => Promise<T>, ok: (v: T) => boolean, ms = 90_000): Promise<T> {
-    const deadline = Date.now() + ms;
-    let last: T | undefined;
-    while (Date.now() < deadline) {
-        last = await probe();
-        if (ok(last)) {
-            return last;
-        }
-        await new Promise((r) => setTimeout(r, 500));
-    }
-    assert.fail(`timed out waiting for ${what}; last value: ${JSON.stringify(last)}`);
-}
+/** The first start of R can be slow, so this waits longer than the shared default. */
+const waitFor: typeof poll = (what, probe, ok, ms = 90_000) => poll(what, probe, ok, ms);
 
 suite('betteR: one live R session shared by console and editor', () => {
     let packagesBefore: string;
@@ -67,13 +55,7 @@ suite('betteR: one live R session shared by console and editor', () => {
 
         doc = await vscode.workspace.openTextDocument(path.join(workspace(), 'analysis.R'));
         await vscode.window.showTextDocument(doc);
-        const ext = vscode.extensions.getExtension<BetteRApi>('better.better-vscode')!;
-        session = await (await ext.activate()).ready();
-    });
-
-    test('console opens in a terminal attached to the session', () => {
-        assert.ok(session.terminal, 'console terminal should open on start');
-        assert.ok(session.isRunning);
+        session = await activateSession();
     });
 
     test('object created in the console completes in the editor (y <- mtcars; y$)', async () => {
