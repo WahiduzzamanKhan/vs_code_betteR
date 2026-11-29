@@ -153,7 +153,8 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
         vscode.commands.registerCommand('betteR.env.clearFilter', () => explorer.setFilter('')),
         vscode.commands.registerCommand('betteR.env.showHidden', () => explorer.setShowHidden(true)),
         vscode.commands.registerCommand('betteR.env.hideHidden', () => explorer.setShowHidden(false)),
-        vscode.commands.registerCommand('betteR.env.remove', (node: EnvNode) => node && explorer.remove([node])),
+        vscode.commands.registerCommand('betteR.env.remove', (node: EnvNode, selected?: EnvNode[]) =>
+            node && explorer.remove(selected?.includes(node) ? selected : [node])),
         vscode.commands.registerCommand('betteR.env.viewData', async (node: EnvNode) => {
             try {
                 await explorer.view(node);

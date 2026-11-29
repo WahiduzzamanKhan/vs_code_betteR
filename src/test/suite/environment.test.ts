@@ -199,6 +199,49 @@ suite('betteR environment explorer: the live session in the side bar', () => {
         await waitFor('env_same gone', () => varNamed(envRoots(), 'env_same'), (n) => !n);
     });
 
+    test('removing several selected objects removes them all', async function () {
+        if (process.env.BETTER_TEST_EXTENSION) {
+            this.skip();
+        }
+        session.execute('env_m1 <- 1; env_m2 <- 2; env_m3 <- 3');
+        const [a, b] = await waitFor(
+            'env_m1..3 listed',
+            () => [varNamed(envRoots(), 'env_m1'), varNamed(envRoots(), 'env_m2'), varNamed(envRoots(), 'env_m3')],
+            (n) => n.every(Boolean),
+        );
+        const confirm = vscode.window.showWarningMessage;
+        let prompt = '';
+        (vscode.window as { showWarningMessage: unknown }).showWarningMessage = async (m: string) => ((prompt = m), 'Remove');
+        try {
+            await vscode.commands.executeCommand('betteR.env.remove', a, [a, b]);
+        } finally {
+            (vscode.window as { showWarningMessage: unknown }).showWarningMessage = confirm;
+        }
+        assert.match(prompt, /2 objects/);
+        assert.ok(!varNamed(envRoots(), 'env_m1') && !varNamed(envRoots(), 'env_m2'), 'both gone');
+        assert.ok(varNamed(envRoots(), 'env_m3'), 'the unselected one stays');
+        session.execute('rm(env_m3)');
+    });
+
+    test('a stale variables list is dropped', async () => {
+        session.execute('env_ver <- 1');
+        await waitFor('env_ver listed', () => varNamed(envRoots(), 'env_ver'), (n) => !!n);
+        const apply = (explorer as unknown as { onVariablesEvent(m: string, p: unknown, fromArk: boolean): void }).onVariablesEvent.bind(explorer);
+        const current = (explorer as unknown as { variablesVersion: number }).variablesVersion;
+        apply('refresh', { variables: [], length: 0, version: current - 1 }, true);
+        assert.ok(varNamed(envRoots(), 'env_ver'), 'an older list was ignored');
+        session.execute('rm(env_ver)');
+    });
+
+    test('a variable tooltip shows R names literally', async () => {
+        session.execute('`env *tip_` <- 1');
+        const node = await waitFor('env *tip_ listed', () => varNamed(envRoots(), 'env *tip_'), (n) => !!n);
+        const item = explorer.environment.getTreeItem(node!);
+        const text = (item.tooltip as vscode.MarkdownString).value;
+        assert.ok(text.includes('\\*tip\\_'), `name escaped: ${text}`);
+        session.execute('rm(`env *tip_`)');
+    });
+
     test('hidden objects show on request and can be removed', async function () {
         // Replaces a vscode.window function, which only reaches an extension
         // loaded from this repo (see BETTER_TEST_EXTENSION in runTest.ts).

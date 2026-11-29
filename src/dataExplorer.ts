@@ -1029,7 +1029,7 @@ function html(): string {
   function setState(next) {
     const sameSchema = !!st && (!next.schema || (st.schema.length === next.schema.length && st.schema.every((c, i) => c.name === next.schema[i].name)));
     if (!next.schema) next.schema = st ? st.schema : [];
-    if (!st || next.gen !== st.gen) { cache = new Map(); labels = new Map(); inflight = new Set(); failures = new Map(); lastVisible = ''; }
+    cache = new Map(); labels = new Map(); inflight = new Set(); failures = new Map(); lastVisible = '';
     st = next;
     if (!sameSchema) {
       widths = st.schema.map((c) => Math.min(300, Math.ceil(Math.max(textWidth(c.name, true), textWidth(c.type)) + 34)));

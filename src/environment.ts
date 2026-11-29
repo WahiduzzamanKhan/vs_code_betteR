@@ -233,6 +233,8 @@ export class EnvironmentExplorer implements vscode.Disposable {
     filter = '';
     /** R is at a browser prompt, so ark reports the debug frame's objects. */
     browsing = false;
+    /** The newest `version` of ark's variables that has been applied. */
+    private variablesVersion = -1;
     private session: Session | undefined;
     private sessionListeners: vscode.Disposable[] = [];
     private stateTimer: NodeJS.Timeout | undefined;
@@ -295,7 +297,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
             (node) => this.treeItem(node),
         );
         this.views = [
-            vscode.window.createTreeView('betteR.environment', { treeDataProvider: this.environment, showCollapseAll: true }),
+            vscode.window.createTreeView('betteR.environment', { treeDataProvider: this.environment, showCollapseAll: true, canSelectMany: true }),
             vscode.window.createTreeView('betteR.searchPath', { treeDataProvider: this.searchPath, showCollapseAll: true }),
             vscode.window.createTreeView('betteR.namespaces', { treeDataProvider: this.namespaces }),
             vscode.window.createTreeView('betteR.sessionInfo', { treeDataProvider: this.info }),
@@ -333,6 +335,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
         this.state = undefined;
         this.memory = undefined;
         this.browsing = false;
+        this.variablesVersion = -1;
         this.sessionListeners = session
             ? [
                   session.onVariablesEvent((e) => this.onVariablesEvent(e.method, e.params)),
@@ -355,6 +358,14 @@ export class EnvironmentExplorer implements vscode.Disposable {
      * deleted names are hidden here until ark's next update reports them gone.
      */
     private onVariablesEvent(method: string, params: unknown, fromArk = true): void {
+        // A `list` reply can arrive after a newer event from the same chunk.
+        const version = (params as { version?: unknown } | undefined)?.version;
+        if (typeof version === 'number') {
+            if (version < this.variablesVersion) {
+                return;
+            }
+            this.variablesVersion = version;
+        }
         if (fromArk) {
             this.deleted.clear();
         }
@@ -636,7 +647,8 @@ export class EnvironmentExplorer implements vscode.Disposable {
             return;
         }
         const where = this.browsing ? 'the debug frame' : 'the global environment';
-        const hidden = this.showHidden ? ', including hidden objects' : '';
+        const includeHidden = this.showHidden && !this.browsing;
+        const hidden = includeHidden ? ', including hidden objects' : '';
         const choice = await vscode.window.showWarningMessage(
             `Remove all objects from ${where}${hidden}?`,
             { modal: true },
@@ -645,7 +657,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
         if (choice !== 'Clear') {
             return;
         }
-        await this.session.commRpc('variables', 'clear', { include_hidden_objects: this.showHidden });
+        await this.session.commRpc('variables', 'clear', { include_hidden_objects: includeHidden });
         await this.refresh();
     }
 
@@ -758,7 +770,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
                 item.description = v.display_value;
                 item.iconPath = new vscode.ThemeIcon(KIND_ICONS[v.kind] ?? 'symbol-variable');
                 const tooltip = new vscode.MarkdownString();
-                tooltip.appendMarkdown(`**${v.display_name}** · ${v.type_info || v.display_type}`);
+                tooltip.appendMarkdown('**').appendText(v.display_name).appendMarkdown('** · ').appendText(v.type_info || v.display_type);
                 if (v.size) {
                     tooltip.appendMarkdown(`  \nSize: ${formatBytes(v.size)}`);
                 }
