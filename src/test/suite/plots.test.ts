@@ -2,6 +2,7 @@ import * as assert from 'assert';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import type { BetteRApi } from '../../extension';
+import { plotTarget } from '../../plots';
 import type { Session } from '../../session';
 
 const workspace = () => vscode.workspace.workspaceFolders![0].uri.fsPath;
@@ -146,5 +147,26 @@ suite('betteR plots: R graphics in a VS Code pane, no httpgd', () => {
         // New plots still arrive after a clear.
         session.execute('plot(1:2)');
         await waitFor('plot after clear', () => session.plots.plots.length, (n) => n === 1);
+    });
+
+    test('removing an earlier plot keeps the same plot selected', async () => {
+        session.plots.clear();
+        session.execute('plot(1:3)');
+        session.execute('plot(1:4)');
+        session.execute('plot(1:5)');
+        await waitFor('three plots', () => session.plots.plots.length, (n) => n === 3);
+        const [first, , third] = session.plots.plots.map((p) => p.commId);
+        assert.strictEqual(session.plots.index, 2);
+        session.plots.onClose(first);
+        assert.strictEqual(session.plots.plots.length, 2);
+        assert.strictEqual(session.plots.current!.commId, third, 'still showing the same plot');
+    });
+
+    test('save picks the format from the extension, defaulting to PNG', () => {
+        const at = (p: string) => plotTarget(vscode.Uri.file(p));
+        assert.deepStrictEqual([at('/x/a.svg').format, at('/x/a.svg').uri.path], ['svg', '/x/a.svg']);
+        assert.deepStrictEqual([at('/x/a.PNG').format, at('/x/a.PNG').uri.path], ['png', '/x/a.PNG']);
+        assert.deepStrictEqual([at('/x/a.jpg').format, at('/x/a.jpg').uri.path], ['png', '/x/a.jpg.png']);
+        assert.deepStrictEqual([at('/x/a').format, at('/x/a').uri.path], ['png', '/x/a.png']);
     });
 });
