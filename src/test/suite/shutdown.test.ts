@@ -13,7 +13,9 @@ function runningKernels(): number[] {
         const filter = `ParentProcessId=${process.pid}`;
         const script =
             `Get-CimInstance Win32_Process -Filter '${filter}' | ` +
-            `Where-Object { $_.CommandLine -match '--connection_file' } | ForEach-Object { $_.ProcessId }`;
+            // Not this PowerShell, a child of the extension host too, whose
+            // own command line contains the pattern.
+            `Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match '--connection_file' } | ForEach-Object { $_.ProcessId }`;
         return cp
             .execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
                 encoding: 'utf8',
