@@ -697,6 +697,12 @@ export class Session implements vscode.Disposable {
 
     /** Shows the console terminal, creating it (attached to this session) if needed. */
     openConsole(preserveFocus = false): vscode.Terminal {
+        if (this.terminal?.exitStatus) {
+            // The console process exited (a crash, a rejected setting); VS Code
+            // keeps the dead terminal, and code sent to it would never run.
+            this.terminal.dispose();
+            this.terminal = undefined;
+        }
         if (!this.terminal) {
             this.terminal = vscode.window.createTerminal({
                 name: CONSOLE_NAME,
@@ -713,6 +719,8 @@ export class Session implements vscode.Disposable {
                 env: { BETTER_IDE_TOKEN: this.ide.token },
                 cwd: this.cwd,
                 iconPath: new vscode.ThemeIcon('terminal'),
+                // Its connection file, port and token are good for this session only.
+                isTransient: true,
             });
             consoleTerminals.add(this.terminal);
         }
@@ -793,7 +801,17 @@ export class Session implements vscode.Disposable {
         }
     }
 
-    async dispose(): Promise<void> {
+    /** Closes the console terminal; a crashed session leaves it open until then. */
+    closeTerminal(): void {
+        this.terminal?.dispose();
+        this.terminal = undefined;
+    }
+
+    /**
+     * Stops the session. With `keepTerminal`, the console terminal stays open
+     * (for a crash, so its last output can be read); `closeTerminal` ends it.
+     */
+    async dispose(keepTerminal = false): Promise<void> {
         if (this.disposed) {
             return;
         }
@@ -817,7 +835,9 @@ export class Session implements vscode.Disposable {
         this.pendingRpcs.clear();
         this.pendingRenders.clear();
         this.disposables.forEach((d) => d.dispose());
-        this.terminal?.dispose();
+        if (!keepTerminal) {
+            this.closeTerminal();
+        }
         try {
             await this.client.stop(2000);
         } catch {

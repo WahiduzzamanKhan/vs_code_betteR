@@ -46,7 +46,8 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
         void vscode.window
             .showWarningMessage(reason ? `The R session ended: ${reason}` : 'The R session ended.', 'Restart R')
             .then((choice) => choice && vscode.commands.executeCommand('betteR.restart'));
-        void session.dispose();
+        // Keep the console terminal: it holds the crash's last output. Restart closes it.
+        void session.dispose(true);
     };
 
     /** Starts a session, showing how it went; the promise rejects if it failed. */
@@ -82,7 +83,9 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
         active = undefined;
         explorer.attach(undefined);
         current = (async () => {
-            await (await previous?.catch(() => undefined))?.dispose();
+            const old = await previous?.catch(() => undefined);
+            await old?.dispose();
+            old?.closeTerminal();
             return start();
         })();
         return current;
@@ -261,4 +264,5 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
 export async function deactivate(): Promise<void> {
     const s = await current?.catch(() => undefined);
     await s?.dispose();
+    s?.closeTerminal();
 }
