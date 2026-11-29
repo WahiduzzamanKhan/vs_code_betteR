@@ -1,5 +1,8 @@
 import * as assert from 'assert';
-import { MIN_CONSOLE_VERSION, PROTOCOL, consoleVersionProblem, parseVersion, protocolProblem } from '../../compat';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { MIN_CONSOLE_VERSION, PROTOCOL, checkConsoleVersion, consoleVersionProblem, parseVersion, protocolProblem } from '../../compat';
 
 suite('Compatibility with the console', () => {
     test('versions are read from `better --version` output', () => {
@@ -29,6 +32,27 @@ suite('Compatibility with the console', () => {
         // Unreadable output isn't a reason to refuse.
         for (const unknown of ['', 'something else', 'better', 'better dev']) {
             assert.strictEqual(consoleVersionProblem(unknown, 'b'), undefined, unknown);
+        }
+    });
+
+    test('a failed `--version` is not cached', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        // Fails the first time it runs (as a slow first-run scan would), then reports an old version.
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'better-version-'));
+        const script = path.join(dir, 'better');
+        const marker = path.join(dir, 'ran');
+        fs.writeFileSync(script, `#!/bin/sh\nif [ ! -e '${marker}' ]; then touch '${marker}'; exit 1; fi\necho 'better 0.0.1'\n`, {
+            mode: 0o755,
+        });
+        try {
+            const log: string[] = [];
+            await checkConsoleVersion(script, (line) => log.push(line));
+            assert.ok(log.some((l) => /Could not read/.test(l)), log.join('\n'));
+            await assert.rejects(checkConsoleVersion(script, () => undefined), /too old/);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
         }
     });
 

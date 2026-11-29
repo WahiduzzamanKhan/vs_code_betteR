@@ -663,36 +663,43 @@ export class Session implements vscode.Disposable {
 
     private async completeForConsole(id: number, text: string, offset: number): Promise<void> {
         let items: unknown = [];
+        let error: string | undefined;
         try {
             const position = await this.syncConsoleDoc(text, offset);
             items = (await this.client.sendRequest('textDocument/completion', { textDocument: { uri: CONSOLE_DOC_URI }, position })) ?? [];
         } catch (err) {
             this.output.appendLine(`Console completion failed: ${err}`);
+            error = String(err);
         }
-        this.ide.send({ type: 'complete_reply', id, items });
+        // An `error` tells the console this wasn't an answer, so it won't cache it.
+        this.ide.send({ type: 'complete_reply', id, items, ...(error !== undefined && { error }) });
     }
 
     /** Help for the completion the console has selected (`completionItem/resolve`), shown beside its menu. */
     private async resolveForConsole(id: number, item: unknown): Promise<void> {
         let resolved = item;
+        let error: string | undefined;
         try {
             resolved = (await this.client.sendRequest('completionItem/resolve', item)) ?? item;
         } catch (err) {
             this.output.appendLine(`Console completion help failed: ${err}`);
+            error = String(err);
         }
-        this.ide.send({ type: 'resolve_reply', id, item: resolved });
+        this.ide.send({ type: 'resolve_reply', id, item: resolved, ...(error !== undefined && { error }) });
     }
 
     /** The signature of the call around the console's cursor, shown under its input. */
     private async signatureForConsole(id: number, text: string, offset: number): Promise<void> {
         let help: unknown = null;
+        let error: string | undefined;
         try {
             const position = await this.syncConsoleDoc(text, offset);
             help = (await this.client.sendRequest('textDocument/signatureHelp', { textDocument: { uri: CONSOLE_DOC_URI }, position })) ?? null;
         } catch (err) {
             this.output.appendLine(`Console signature help failed: ${err}`);
+            error = String(err);
         }
-        this.ide.send({ type: 'signature_reply', id, help });
+        this.ide.send({ type: 'signature_reply', id, help, ...(error !== undefined && { error }) });
     }
 
     /** Shows the console terminal, creating it (attached to this session) if needed. */

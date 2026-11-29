@@ -152,6 +152,34 @@ suite('betteR: one live R session shared by console and editor', () => {
         }
     });
 
+    test('a failed language-client request is reported as an error, not an empty answer', async () => {
+        const replies: { type: string; id: number; error?: string }[] = [];
+        const send = session.ide.send.bind(session.ide);
+        session.ide.send = (msg) => {
+            if (/_reply$/.test(String(msg.type))) {
+                replies.push(msg as never);
+            }
+            send(msg);
+        };
+        const client = (session as unknown as { client: { sendRequest(...args: unknown[]): Promise<unknown> } }).client;
+        const sendRequest = client.sendRequest;
+        client.sendRequest = () => Promise.reject(new Error('request timed out'));
+        try {
+            const onMessage = (msg: object) => (session as unknown as { onIdeMessage(msg: object): void }).onIdeMessage(msg);
+            onMessage({ type: 'complete', id: 5001, text: 'mea', offset: 3 });
+            onMessage({ type: 'resolve', id: 5002, item: { label: 'mean' } });
+            onMessage({ type: 'signature', id: 5003, text: 'mean(', offset: 5 });
+            await waitFor('three replies', async () => replies, (r) => r.length >= 3, 15_000);
+            assert.deepStrictEqual(replies.map((r) => r.id).sort(), [5001, 5002, 5003]);
+            for (const reply of replies) {
+                assert.match(reply.error ?? '', /request timed out/, reply.type);
+            }
+        } finally {
+            client.sendRequest = sendRequest;
+            session.ide.send = send;
+        }
+    });
+
     test('the console channel closes connections without the right token', async () => {
         // Resolves with whatever the server sent before closing the connection.
         const attempt = (data: string) =>
