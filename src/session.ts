@@ -801,6 +801,34 @@ export class Session implements vscode.Disposable {
         }
     }
 
+    /**
+     * Replaces the console terminal with a new one, which reads the settings
+     * again. R keeps running, so no variable is lost. Waits for the old one
+     * to close first.
+     */
+    async reopenConsole(): Promise<void> {
+        const old = this.terminal;
+        if (old) {
+            const closed = new Promise<void>((resolve) => {
+                const sub = vscode.window.onDidCloseTerminal((t) => {
+                    if (t === old) {
+                        sub.dispose();
+                        resolve();
+                    }
+                });
+            });
+            this.closeTerminal();
+            await closed;
+            // The old console's socket lingers until its process is gone; a
+            // message sent to it (a Run Selection, an evaluate) would be lost.
+            // Queue messages for the new console instead.
+            this.ide.detachConsole();
+        }
+        if (!this.disposed) {
+            this.openConsole();
+        }
+    }
+
     /** Closes the console terminal; a crashed session leaves it open until then. */
     closeTerminal(): void {
         this.terminal?.dispose();

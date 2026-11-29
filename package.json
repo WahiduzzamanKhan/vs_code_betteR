@@ -194,13 +194,13 @@
         "betteR.console.startup.r_home": {
           "type": "string",
           "default": "",
-          "markdownDescription": "R installation to use (its `R_HOME`). Empty: `$R_HOME`, else `R RHOME`. Used by the R kernel, unless `#betteR.arkPath#` is set. Changes apply when the R session restarts. Left unset, the console's `config.toml` decides.",
+          "markdownDescription": "R installation to use (its `R_HOME`). Empty: `$R_HOME`, else `R RHOME`. Used by the R kernel, unless `#betteR.arkPath#` is set. A change asks you to restart R, which ends the session and its variables. Left unset, the console's `config.toml` decides.",
           "order": 10
         },
         "betteR.console.startup.banner": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Show the R version / ark / key-hint lines when the console starts. Changes apply when the R console restarts. Left unset, the console's `config.toml` decides.",
+          "markdownDescription": "Show the R version / ark / key-hint lines when the console starts. A change reopens the console; R keeps running. Left unset, the console's `config.toml` decides.",
           "order": 11
         },
         "betteR.console.startup.inline_plots": {
@@ -220,13 +220,13 @@
             "Sixel graphics.",
             "Don't draw plots in the terminal."
           ],
-          "markdownDescription": "How plots are drawn in the terminal. `auto` detects the terminal. Changes apply when the R console restarts. Left unset, the console's `config.toml` decides.",
+          "markdownDescription": "How plots are drawn in the terminal. `auto` detects the terminal. A change reopens the console; R keeps running. Left unset, the console's `config.toml` decides.",
           "order": 12
         },
         "betteR.console.completion.lsp": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Completions from ark's language server. Changes apply when the R console restarts. Left unset, the console's `config.toml` decides.",
+          "markdownDescription": "Completions from ark's language server. A change reopens the console; R keeps running. Left unset, the console's `config.toml` decides.",
           "order": 13
         },
         "betteR.console.completion.popup": {
@@ -240,7 +240,7 @@
             "Show suggestions as you type.",
             "Show suggestions only when Tab is pressed."
           ],
-          "markdownDescription": "Show completion suggestions as you type, or only when Tab is pressed. Changes apply when the R console restarts. Left unset, the console's `config.toml` decides.",
+          "markdownDescription": "Show completion suggestions as you type, or only when Tab is pressed. A change reopens the console; R keeps running. Left unset, the console's `config.toml` decides.",
           "order": 14
         },
         "betteR.console.completion.min_chars": {
@@ -248,7 +248,7 @@
           "minimum": 0,
           "maximum": 10,
           "default": 3,
-          "markdownDescription": "Only with `#betteR.console.completion.popup#` set to `typing`: name characters typed before the cursor before suggestions show. After `$`, `@` or `::`, suggestions always show, whatever this is set to. Ignored with `popup` set to `tab`. Changes apply when the R console restarts. Left unset, the console's `config.toml` decides.",
+          "markdownDescription": "Only with `#betteR.console.completion.popup#` set to `typing`: name characters typed before the cursor before suggestions show. After `$`, `@` or `::`, suggestions always show, whatever this is set to. Ignored with `popup` set to `tab`. A change reopens the console; R keeps running. Left unset, the console's `config.toml` decides.",
           "order": 15
         },
         "betteR.console.completion.delay_ms": {
@@ -256,7 +256,7 @@
           "minimum": 0,
           "maximum": 2000,
           "default": 0,
-          "markdownDescription": "Only with `#betteR.console.completion.popup#` set to `typing`: how long typing must pause (milliseconds) before suggestions show. Each key press restarts the wait. Ignored with `popup` set to `tab`. Changes apply when the R console restarts. Left unset, the console's `config.toml` decides.",
+          "markdownDescription": "Only with `#betteR.console.completion.popup#` set to `typing`: how long typing must pause (milliseconds) before suggestions show. Each key press restarts the wait. Ignored with `popup` set to `tab`. A change reopens the console; R keeps running. Left unset, the console's `config.toml` decides.",
           "order": 16
         },
         "betteR.console.completion.accept": {
@@ -270,7 +270,7 @@
             "Tab takes the highlighted suggestion.",
             "Enter takes the highlighted suggestion when the menu is open and runs the line when it isn't; Tab still opens the menu and moves to the next item."
           ],
-          "markdownDescription": "Key that takes the highlighted completion suggestion. Changes apply when the R console restarts. Left unset, the console's `config.toml` decides.",
+          "markdownDescription": "Key that takes the highlighted completion suggestion. A change reopens the console; R keeps running. Left unset, the console's `config.toml` decides.",
           "order": 17
         },
         "betteR.console.completion.max_suggestions": {
@@ -278,7 +278,7 @@
           "minimum": 1,
           "maximum": 50,
           "default": 5,
-          "markdownDescription": "Most suggestions shown at once in the completion menu (the border isn't counted). With more matches, the menu scrolls. Changes apply when the R console restarts. Left unset, the console's `config.toml` decides.",
+          "markdownDescription": "Most suggestions shown at once in the completion menu (the border isn't counted). With more matches, the menu scrolls. A change reopens the console; R keeps running. Left unset, the console's `config.toml` decides.",
           "order": 18
         },
         "betteR.console.editing.newline": {
@@ -303,13 +303,13 @@
           "type": "integer",
           "minimum": 0,
           "default": 10000,
-          "markdownDescription": "Lines kept in the history file. `0` keeps no history. Changes apply when the R console restarts. Left unset, the console's `config.toml` decides.",
+          "markdownDescription": "Lines kept in the history file. `0` keeps no history. A change reopens the console; R keeps running. Left unset, the console's `config.toml` decides.",
           "order": 20
         },
         "betteR.console.history.suggestions": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Fish-style suggestion: the rest of a matching history line in grey after the cursor; Right arrow takes it. Changes apply when the R console restarts. Left unset, the console's `config.toml` decides.",
+          "markdownDescription": "Fish-style suggestion: the rest of a matching history line in grey after the cursor; Right arrow takes it. A change reopens the console; R keeps running. Left unset, the console's `config.toml` decides.",
           "order": 21
         }
       }

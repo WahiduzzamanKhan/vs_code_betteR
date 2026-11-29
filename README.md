@@ -167,7 +167,7 @@ The `betteR.console.*` settings change how the R console behaves. They are the c
 
 - A setting you set in VS Code (user or workspace settings) is passed to the console as `--set key=value` and wins over `config.toml`.
 - A setting you leave unset in VS Code isn't passed, so `config.toml` (or the console's default) decides.
-- The console reads its settings when it starts. Changing one while the console runs shows *Restart the R console to apply.* with a **Restart** button, which restarts the R session and its console.
+- The console reads its settings when it starts. Changing one while the console is open reopens the console terminal at once; the R session keeps running, so your variables stay. Only `betteR.console.startup.r_home`, `betteR.consolePath` and `betteR.arkPath` need a new R session: changing one shows *Restart R to apply this setting* with a **Restart R** button, and the restart ends the session and its variables. `betteR.console.editing.newline` needs neither.
 
 | Setting | Values | Default | Description |
 |---|---|---|---|
