@@ -94,8 +94,12 @@ async function main(): Promise<void> {
             launchArgs: [workspace, '--disable-extensions', '--disable-workspace-trust'],
             // Passed to VS Code itself, so the terminals and the kernel get them too.
             extensionTestsEnv: {
-                BETTER_CONFIG: path.join(configHome, 'better', 'config.toml'),
+                // Empty counts as unset: the console then uses its default location under
+                // XDG_CONFIG_HOME (APPDATA on Windows), where it writes the template. A
+                // named file isn't created when missing.
+                BETTER_CONFIG: '',
                 XDG_CONFIG_HOME: configHome,
+                APPDATA: configHome,
             },
         });
         // The console wrote its template there, so it read that file, not the user's.
