@@ -1,8 +1,10 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
+import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { ArkDapBridge } from '../../dap';
 import type { BetteRApi } from '../../extension';
 import type { Session } from '../../session';
 
@@ -62,19 +64,8 @@ suite('betteR debugger: browser() and breakpoints in VS Code', () => {
     let session: Session;
     let doc: vscode.TextDocument;
     let editor: vscode.TextEditor;
-    /** Bodies of every `stopped` event VS Code received from the adapter. */
-    const stops: { preserveFocusHint?: boolean }[] = [];
 
     suiteSetup(async () => {
-        vscode.debug.registerDebugAdapterTrackerFactory('ark', {
-            createDebugAdapterTracker: () => ({
-                onDidSendMessage: (m) => {
-                    if (m.type === 'event' && m.event === 'stopped') {
-                        stops.push(m.body);
-                    }
-                },
-            }),
-        });
         doc = await vscode.workspace.openTextDocument(path.join(workspace(), 'debug.R'));
         editor = await vscode.window.showTextDocument(doc);
         const ext = vscode.extensions.getExtension<BetteRApi>('better.better-vscode')!;
@@ -160,5 +151,46 @@ suite('betteR debugger: browser() and breakpoints in VS Code', () => {
         terminal.show = show;
 
         await vscode.commands.executeCommand('workbench.action.debug.continue');
+    });
+});
+
+suite('betteR debugger: launching and bridge errors', () => {
+    test('F5 (a launch request) is declined with an explanation, not a debug session', async () => {
+        const started = await vscode.debug.startDebugging(undefined, { type: 'ark', request: 'launch', name: 'Launch' });
+        assert.strictEqual(started, false);
+        assert.strictEqual(arkSession(), undefined);
+    });
+
+    test('the DAP bridge logs a failed connection and survives a malformed frame', async () => {
+        const errors: string[] = [];
+        const log = { error: (m: string) => errors.push(m) } as unknown as vscode.LogOutputChannel;
+
+        // Nothing listens on the port: the failure must be logged.
+        const probe = net.createServer();
+        await new Promise<void>((r) => probe.listen(0, '127.0.0.1', r));
+        const closedPort = (probe.address() as net.AddressInfo).port;
+        await new Promise((r) => probe.close(r));
+        const refused = new ArkDapBridge(closedPort, () => false, log);
+        await waitFor('connection error to be logged', () => errors.length, (n) => n > 0, 10_000);
+        assert.match(errors[0], /connection/);
+        refused.dispose();
+
+        // A bad frame is logged and dropped; a good one after it still arrives.
+        errors.length = 0;
+        const server = net.createServer((c) => {
+            const bad = 'not json';
+            const good = JSON.stringify({ type: 'event', event: 'output', body: {} });
+            c.write(`Content-Length: ${bad.length}\r\n\r\n${bad}Content-Length: ${good.length}\r\n\r\n${good}`);
+        });
+        await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+        const bridge = new ArkDapBridge((server.address() as net.AddressInfo).port, () => false, log);
+        const received: { event?: string }[] = [];
+        bridge.onDidSendMessage((m) => received.push(m as { event?: string }));
+        await waitFor('the good frame', () => received.length, (n) => n > 0, 10_000);
+        assert.strictEqual(received[0].event, 'output');
+        assert.strictEqual(errors.length, 1);
+        assert.match(errors[0], /bad frame/);
+        bridge.dispose();
+        await new Promise((r) => server.close(r));
     });
 });

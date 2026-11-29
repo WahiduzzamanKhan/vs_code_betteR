@@ -194,13 +194,29 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
                 }
             }),
         ),
+        // The extension attaches the debugger itself (browser() or a gutter
+        // breakpoint). Anything else, such as F5 on an R file, has nothing to
+        // launch, so say so instead of failing with a missing configuration.
+        vscode.debug.registerDebugConfigurationProvider('ark', {
+            resolveDebugConfiguration: (_folder, config) => {
+                if (config.request === 'attach') {
+                    return config;
+                }
+                void vscode.window.showInformationMessage(
+                    'betteR attaches the debugger by itself: set a breakpoint in the gutter or call browser() in the R console, then run your code.',
+                );
+                return null;
+            },
+        }),
         vscode.debug.registerDebugAdapterDescriptorFactory('ark', {
             createDebugAdapterDescriptor: () => {
                 const s = active;
                 if (!s?.dapPort) {
                     throw new Error('The R console is not connected to the debugger yet.');
                 }
-                return new vscode.DebugAdapterInlineImplementation(new ArkDapBridge(s.dapPort, () => s.paused));
+                return new vscode.DebugAdapterInlineImplementation(
+                    new ArkDapBridge(s.dapPort, () => s.paused, output),
+                );
             },
         }),
         vscode.workspace.registerTextDocumentContentProvider('ark', {
