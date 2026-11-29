@@ -41,7 +41,10 @@ suite('betteR plots: R graphics in a VS Code pane, no httpgd', () => {
         const before = session.plots.plots.length;
         session.execute('plot(1:10, main = "betteR")');
         await waitFor('plot to arrive', () => session.plots.plots.length, (n) => n === before + 1);
-        assert.ok(session.plots.isVisible, 'R Plots pane is shown');
+        // The pane already exists, behind the R Viewer that the interactive
+        // suite opened in the same group. reveal() is asynchronous: `visible`
+        // turns true only once VS Code reports the new view state.
+        await waitFor('R Plots pane to be shown', () => session.plots.isVisible, (v) => v);
         assert.ok(
             vscode.window.tabGroups.all.some((g) => g.tabs.some((t) => t.label === 'R Plots')),
             'R Plots tab exists',
