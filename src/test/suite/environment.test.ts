@@ -2,7 +2,7 @@ import * as assert from 'assert';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import type { BetteRApi } from '../../extension';
-import { matchesFilter } from '../../environment';
+import { matchesFilter, rExpression } from '../../environment';
 import type { EnvironmentExplorer, EnvNode } from '../../environment';
 import type { Session } from '../../session';
 
@@ -122,6 +122,32 @@ suite('betteR environment explorer: the live session in the side bar', () => {
         session.execute('detach("package:tools")');
     });
 
+    test('search path entries with the same name get their own ids and list their own objects', async () => {
+        session.execute('attach(list(dup_first = 1), name = "dup_env"); attach(list(dup_second = 2), name = "dup_env")');
+        try {
+            const entries = await waitFor(
+                'both dup_env entries on the search path',
+                async () => (await explorer.refresh(), explorer.searchPath.getChildren() as EnvNode[]),
+                (nodes) => nodes.filter((n) => n.type === 'search' && n.name === 'dup_env').length === 2,
+            );
+            const ids = entries.map((n) => explorer.searchPath.getTreeItem(n).id);
+            assert.strictEqual(new Set(ids).size, ids.length, `tree ids are unique: ${ids.join(', ')}`);
+            // The most recent attach comes first on the search path.
+            const [newer, older] = entries.filter((n) => n.type === 'search' && n.name === 'dup_env');
+            const objects = async (node: EnvNode) =>
+                ((await explorer.searchPath.getChildren(node)) as EnvNode[]).flatMap((o) => (o.type === 'object' ? [o.name] : []));
+            assert.deepStrictEqual(await objects(newer), ['dup_second']);
+            assert.deepStrictEqual(await objects(older), ['dup_first']);
+            // Code that refers to an object reaches the right entry too.
+            const [second] = (await explorer.searchPath.getChildren(newer)) as EnvNode[];
+            const [first] = (await explorer.searchPath.getChildren(older)) as EnvNode[];
+            assert.strictEqual(await session.evaluate(rExpression(second)!), 2);
+            assert.strictEqual(await session.evaluate(rExpression(first)!), 1);
+        } finally {
+            session.execute('detach("dup_env"); detach("dup_env")');
+        }
+    });
+
     test('removing an object updates the view at once, without running anything', async function () {
         // Replaces a vscode.window function, which only reaches an extension
         // loaded from this repo (see BETTER_TEST_EXTENSION in runTest.ts).
@@ -148,6 +174,29 @@ suite('betteR environment explorer: the live session in the side bar', () => {
         session.execute('rm(env_gone)');
     });
 
+    test('an object removed and then re-created with the same value shows again', async function () {
+        if (process.env.BETTER_TEST_EXTENSION) {
+            this.skip();
+        }
+        // NULL is one object, so ark sees no change when it's bound again.
+        session.execute('env_same <- NULL');
+        const node = await waitFor('env_same listed', () => varNamed(envRoots(), 'env_same'), (n) => !!n);
+        const confirm = vscode.window.showWarningMessage;
+        (vscode.window as { showWarningMessage: unknown }).showWarningMessage = async () => 'Remove';
+        try {
+            await vscode.commands.executeCommand('betteR.env.remove', node);
+        } finally {
+            (vscode.window as { showWarningMessage: unknown }).showWarningMessage = confirm;
+        }
+        assert.ok(!varNamed(envRoots(), 'env_same'), 'gone right after Remove');
+
+        // Refresh, as the view does after each prompt while it's visible.
+        session.execute('env_same <- NULL');
+        await waitFor('env_same back', async () => (await explorer.refresh(), varNamed(envRoots(), 'env_same')), (n) => !!n);
+        session.execute('rm(env_same)');
+        await waitFor('env_same gone', () => varNamed(envRoots(), 'env_same'), (n) => !n);
+    });
+
     test('hidden objects show on request and can be removed', async function () {
         // Replaces a vscode.window function, which only reaches an extension
         // loaded from this repo (see BETTER_TEST_EXTENSION in runTest.ts).
@@ -172,5 +221,55 @@ suite('betteR environment explorer: the live session in the side bar', () => {
         }
         await waitFor('.env_hidden removed', async () => (await explorer.refresh(), varNamed(envRoots(), '.env_hidden')), (n) => !n);
         await explorer.setShowHidden(false);
+    });
+
+    test('hidden objects R cannot read are listed as errors, and nothing is forced or run', async () => {
+        session.execute(
+            [
+                '.env_flag <- 0',
+                'delayedAssign(".env_bad", stop("boom"))',
+                'makeActiveBinding(".env_active", function() { .env_flag <<- .env_flag + 1; 1 }, globalenv())',
+                '.env_miss <- quote(expr = )',
+                '.env_ok <- 1',
+            ].join('; '),
+        );
+        try {
+            await explorer.setShowHidden(true);
+            const nodes = await waitFor(
+                'hidden objects listed',
+                async () => (await explorer.refresh(), envRoots()),
+                (n) => !!varNamed(n, '.env_ok') && !!varNamed(n, '.env_bad') && !!varNamed(n, '.env_miss') && !!varNamed(n, '.env_active'),
+            );
+            assert.strictEqual(varNamed(nodes, '.env_bad')!.variable.display_type, '<error>');
+            assert.match(varNamed(nodes, '.env_bad')!.variable.display_value, /boom/);
+            assert.strictEqual(varNamed(nodes, '.env_miss')!.variable.display_type, '<error>');
+            assert.strictEqual(varNamed(nodes, '.env_active')!.variable.display_type, 'active binding');
+            assert.strictEqual(varNamed(nodes, '.env_ok')!.variable.display_type, 'numeric');
+            // The other views still update while a hidden object is unreadable.
+            assert.ok(explorer.state && explorer.searchPath.getChildren());
+            assert.ok((explorer.searchPath.getChildren() as EnvNode[]).length > 0);
+            assert.ok((explorer.info.getChildren() as EnvNode[]).length > 0);
+            assert.strictEqual(await session.evaluate('.env_flag'), 0, 'the active binding was never read');
+        } finally {
+            await explorer.setShowHidden(false);
+            session.execute('rm(list = c(".env_flag", ".env_bad", ".env_active", ".env_miss", ".env_ok"), envir = globalenv())');
+        }
+    });
+
+    test('expanding an object with more than 1000 parts ends in a "… N more" node', async () => {
+        session.execute('env_big <- as.numeric(1:1500); env_edge <- as.numeric(1:1000)');
+        const big = await waitFor('env_big listed', () => varNamed(envRoots(), 'env_big'), (n) => !!n);
+        const children = (await explorer.environment.getChildren(big)) as EnvNode[];
+        assert.strictEqual(children.length, 1001);
+        const more = children[1000];
+        assert.deepStrictEqual(more, { type: 'more', count: 500 });
+        assert.strictEqual(explorer.environment.getTreeItem(more).label, '… 500 more');
+
+        // Exactly 1000 parts are all shown, with no marker.
+        const edge = await waitFor('env_edge listed', () => varNamed(envRoots(), 'env_edge'), (n) => !!n);
+        const all = (await explorer.environment.getChildren(edge)) as EnvNode[];
+        assert.strictEqual(all.length, 1000);
+        assert.ok(all.every((n) => n.type === 'var'));
+        session.execute('rm(env_big, env_edge)');
     });
 });
