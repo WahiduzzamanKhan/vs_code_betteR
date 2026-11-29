@@ -6,7 +6,7 @@ export function run(): Promise<void> {
     const mocha = new Mocha({ ui: 'tdd', color: true, timeout: 180_000 });
     // Sorted, since readdir order differs between file systems, with the
     // suites that restart R last, which would disturb later suites.
-    const last = ['consoleSettings.test.js', 'shutdown.test.js'];
+    const last = ['environment.test.js', 'consoleSettings.test.js', 'shutdown.test.js'];
     const files = fs
         .readdirSync(__dirname)
         .filter((file) => file.endsWith('.test.js'))

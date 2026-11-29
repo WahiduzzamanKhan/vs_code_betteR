@@ -272,4 +272,99 @@ suite('betteR environment explorer: the live session in the side bar', () => {
         assert.ok(all.every((n) => n.type === 'var'));
         session.execute('rm(env_big, env_edge)');
     });
+
+    test('a refresh requested while one is running is not dropped', async () => {
+        assert.ok(!(await session.evaluate<string[]>('search()')).includes('package:splines'), 'splines starts detached');
+        await explorer.refreshState();
+        // Holds the first state read until released, as when R takes a while to answer.
+        const original = session.evaluate;
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        let held = false;
+        session.evaluate = async function <T>(this: Session, code: string): Promise<T> {
+            const result = await original.call(this, code);
+            if (!held && code.includes('search_versions')) {
+                held = true;
+                await gate;
+            }
+            return result as T;
+        };
+        try {
+            const first = explorer.refreshState();
+            await waitFor('the first read to be held', () => held, (h) => h);
+            // library() after the first read: only a second read sees it.
+            await original.call(session, 'library(splines)');
+            const second = explorer.refreshState();
+            release();
+            await Promise.all([first, second]);
+            assert.ok(explorer.state!.search.includes('package:splines'), 'the later request was run');
+            const attached = explorer.searchPath.getChildren() as EnvNode[];
+            assert.ok(attached.some((n) => n.type === 'search' && n.name === 'package:splines'));
+        } finally {
+            session.evaluate = original;
+            release();
+            session.execute('detach("package:splines")');
+        }
+    });
+
+    test('a refresh only redraws the views whose data changed', async () => {
+        // Settled: nothing from earlier tests still on its way.
+        await waitFor(
+            'the state to settle',
+            async () => (await explorer.refreshState(), explorer.state!.search),
+            (search) => !search.includes('package:splines'),
+        );
+        await explorer.refreshState();
+        const fired: string[] = [];
+        const listeners = (['environment', 'searchPath', 'namespaces', 'info'] as const).map((name) =>
+            explorer[name].onDidChangeTreeData(() => fired.push(name)),
+        );
+        try {
+            await explorer.refreshState();
+            assert.deepStrictEqual(fired, [], 'nothing changed, nothing redrawn');
+            await session.evaluate('library(splines)');
+            await explorer.refreshState();
+            assert.deepStrictEqual(fired.sort(), ['info', 'namespaces', 'searchPath']);
+            fired.length = 0;
+            await explorer.refreshState(true);
+            assert.deepStrictEqual(fired.sort(), ['environment', 'info', 'namespaces', 'searchPath'], 'forced: all four');
+        } finally {
+            listeners.forEach((l) => l.dispose());
+            session.execute('detach("package:splines")');
+        }
+    });
+});
+
+// Restarts R, so it runs after the other suites (see index.ts).
+suite('betteR environment explorer: after Restart R', () => {
+    test('a refresh left over from the old session does not block the new one', async function () {
+        const api = await vscode.extensions.getExtension<BetteRApi>('better.better-vscode')!.activate();
+        const old = await api.ready();
+        const explorer = api.environment;
+        await explorer.refreshState();
+        assert.ok(explorer.state, 'the old session is read');
+
+        // R stops answering: the state read and another request wait for an answer that never comes.
+        const send = old.ide.send.bind(old.ide);
+        old.ide.send = (msg) => (msg.type === 'comm_rpc' ? undefined : send(msg));
+        const stuck = explorer.refreshState();
+        const pending = old.evaluate('1').then(
+            () => 'answered',
+            (err: Error) => err.message,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 500));
+
+        await vscode.commands.executeCommand('betteR.restart');
+        const fresh = await api.ready();
+        assert.notStrictEqual(fresh, old);
+
+        // Ending the session rejects what it still had pending, instead of leaving it for the 15 s timeout.
+        assert.match(await pending, /ended/);
+        await stuck;
+        const started = Date.now();
+        await explorer.refreshState();
+        assert.ok(Date.now() - started < 10_000, 'the new session was read without waiting for the old one');
+        assert.ok(explorer.state && (explorer.searchPath.getChildren() as EnvNode[]).length > 0, 'the Session views are filled');
+        fresh.openConsole(true);
+    });
 });

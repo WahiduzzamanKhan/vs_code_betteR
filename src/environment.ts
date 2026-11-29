@@ -143,6 +143,8 @@ const KIND_ICONS: Record<string, string> = {
     connection: 'plug',
 };
 
+const formatMemory = (n: number | undefined) => (n === undefined ? '' : formatBytes(n));
+
 function formatBytes(n: number): string {
     if (n < 1024) {
         return `${n} B`;
@@ -235,7 +237,15 @@ export class EnvironmentExplorer implements vscode.Disposable {
     private sessionListeners: vscode.Disposable[] = [];
     private stateTimer: NodeJS.Timeout | undefined;
     private stale = true;
-    private refreshing: Promise<void> | undefined;
+    /**
+     * The state refresh in progress, and what was asked of it meanwhile. A new
+     * session replaces it, so a refresh left over from the old one can't block
+     * the new session's.
+     */
+    private refreshing: { session: Session; done: Promise<void> } | undefined;
+    private rerun = false;
+    private rerunAll = false;
+    private memoryRead: Promise<void> | undefined;
     /**
      * Names removed with `delete` that ark hasn't reported gone yet. `variables`
      * keeps them, as ark's updates are diffs against its own list; they're only
@@ -293,7 +303,14 @@ export class EnvironmentExplorer implements vscode.Disposable {
         for (const view of this.views) {
             this.disposables.push(
                 view,
-                view.onDidChangeVisibility(({ visible }) => visible && this.stale && this.scheduleStateRefresh(0)),
+                view.onDidChangeVisibility(({ visible }) => {
+                    if (visible && this.stale) {
+                        this.scheduleStateRefresh(0);
+                    }
+                    if (visible && view === this.views[3]) {
+                        void this.updateMemory();
+                    }
+                }),
             );
         }
         this.disposables.push(this.environment, this.searchPath, this.namespaces, this.info);
@@ -306,6 +323,10 @@ export class EnvironmentExplorer implements vscode.Disposable {
     attach(session: Session | undefined): void {
         this.sessionListeners.forEach((d) => d.dispose());
         this.session = session;
+        // A refresh that was waiting on the old session is of no use to the new one.
+        this.refreshing = undefined;
+        this.rerun = false;
+        this.rerunAll = false;
         this.variables = undefined;
         this.deleted.clear();
         this.hidden = [];
@@ -337,10 +358,12 @@ export class EnvironmentExplorer implements vscode.Disposable {
         if (fromArk) {
             this.deleted.clear();
         }
+        let changed = true;
         if (method === 'refresh') {
             this.variables = arr((params as { variables: RVariable[] }).variables);
         } else if (method === 'update') {
             const { assigned, removed } = params as { assigned: RVariable[]; removed: string[] };
+            changed = arr(assigned).length + arr(removed).length > 0;
             const byKey = new Map((this.variables ?? []).map((v) => [v.access_key, v]));
             for (const key of arr(removed)) {
                 byKey.delete(key);
@@ -354,6 +377,11 @@ export class EnvironmentExplorer implements vscode.Disposable {
         }
         this.updateMessages();
         this.environment.refresh();
+        // The `.GlobalEnv` entry of the search path lists these objects too. Other
+        // entries only change with the search path itself, which refreshState sees.
+        if (changed) {
+            this.searchPath.refresh();
+        }
     }
 
     /**
@@ -401,54 +429,121 @@ export class EnvironmentExplorer implements vscode.Disposable {
         }, delay);
     }
 
-    async refreshState(): Promise<void> {
-        // One request at a time; a prompt during it schedules another.
-        if (this.refreshing) {
-            return this.refreshing;
-        }
+    /**
+     * Re-reads the state and redraws the views whose data changed, or all of
+     * them with `all`. One request at a time: asking during one makes it read
+     * again once it's done, and the returned promise covers that too.
+     */
+    refreshState(all = false): Promise<void> {
         const session = this.session;
         if (!session) {
-            return;
+            return Promise.resolve();
         }
-        this.stale = false;
-        this.refreshing = (async () => {
+        if (this.refreshing) {
+            this.rerun = true;
+            this.rerunAll ||= all;
+            return this.refreshing.done;
+        }
+        this.rerunAll = all;
+        const current = { session, done: Promise.resolve() };
+        this.refreshing = current;
+        current.done = (async () => {
             try {
-                const raw = await session.evaluate<Record<string, unknown>>(STATE_CODE);
-                // Apart from the state: a hidden object R can't describe mustn't freeze the other views.
-                let hidden = this.hidden;
-                if (!this.showHidden || this.browsing) {
-                    hidden = [];
-                } else {
-                    try {
-                        hidden = arr(await session.evaluate<HiddenObject[] | HiddenObject>(HIDDEN_CODE));
-                    } catch {
-                        this.stale = true;
-                    }
-                }
-                if (session !== this.session) {
-                    return;
-                }
-                this.state = {
-                    search: arr(raw.search as string[]),
-                    searchVersions: arr(raw.search_versions as string[]),
-                    namespaces: arr(raw.namespaces as string[]),
-                    namespaceVersions: arr(raw.namespace_versions as string[]),
-                    rVersion: String(raw.r_version ?? ''),
-                    platform: String(raw.platform ?? ''),
-                    wd: String(raw.wd ?? ''),
-                };
-                this.hidden = hidden;
-                await this.reconcileDeleted(session);
-                this.memory = session.kernel.pid ? await processMemory(session.kernel.pid) : undefined;
-                this.refreshAll();
-            } catch {
-                // R is busy or the console isn't connected yet; the next prompt retries.
-                this.stale = true;
+                do {
+                    this.rerun = false;
+                    const redrawAll = this.rerunAll;
+                    this.rerunAll = false;
+                    await this.readState(session, redrawAll);
+                } while (this.rerun && session === this.session);
             } finally {
-                this.refreshing = undefined;
+                if (this.refreshing === current) {
+                    this.refreshing = undefined;
+                }
             }
         })();
-        return this.refreshing;
+        return current.done;
+    }
+
+    private async readState(session: Session, redrawAll: boolean): Promise<void> {
+        this.stale = false;
+        try {
+            const raw = await session.evaluate<Record<string, unknown>>(STATE_CODE);
+            // Apart from the state: a hidden object R can't describe mustn't freeze the other views.
+            let hidden = this.hidden;
+            if (!this.showHidden || this.browsing) {
+                hidden = [];
+            } else {
+                try {
+                    hidden = arr(await session.evaluate<HiddenObject[] | HiddenObject>(HIDDEN_CODE));
+                } catch {
+                    this.stale = true;
+                }
+            }
+            if (session !== this.session) {
+                return;
+            }
+            const before = this.state;
+            const state: SessionState = {
+                search: arr(raw.search as string[]),
+                searchVersions: arr(raw.search_versions as string[]),
+                namespaces: arr(raw.namespaces as string[]),
+                namespaceVersions: arr(raw.namespace_versions as string[]),
+                rVersion: String(raw.r_version ?? ''),
+                platform: String(raw.platform ?? ''),
+                wd: String(raw.wd ?? ''),
+            };
+            const hiddenChanged = JSON.stringify(hidden) !== JSON.stringify(this.hidden);
+            this.state = state;
+            this.hidden = hidden;
+            const deletedBefore = this.deleted.size;
+            await this.reconcileDeleted(session);
+            if (session !== this.session) {
+                return;
+            }
+            // Each tree re-reads what it shows when redrawn (expanded entries run `ls()` or `inspect`),
+            // so only the ones whose data changed are.
+            const differs = (pick: (s: SessionState) => unknown) => !before || JSON.stringify(pick(before)) !== JSON.stringify(pick(state));
+            this.updateMessages();
+            if (redrawAll || hiddenChanged || this.deleted.size !== deletedBefore) {
+                this.environment.refresh();
+            }
+            if (redrawAll || differs((s) => [s.search, s.searchVersions])) {
+                this.searchPath.refresh();
+            }
+            if (redrawAll || differs((s) => [s.namespaces, s.namespaceVersions, s.search])) {
+                this.namespaces.refresh();
+            }
+            if (redrawAll || differs((s) => [s.rVersion, s.platform, s.wd, s.namespaces.length, s.search.filter((e) => e.startsWith('package:')).length])) {
+                this.info.refresh();
+            }
+            // Not awaited: reading it mustn't hold up the next refresh.
+            void this.updateMemory();
+        } catch {
+            // R is busy or the console isn't connected yet; the next prompt retries.
+            if (session === this.session) {
+                this.stale = true;
+            }
+        }
+    }
+
+    /** Reads the R process's memory, if the Session view shows it; one `ps` at a time. */
+    private updateMemory(): Promise<void> {
+        const session = this.session;
+        const pid = session?.kernel.pid;
+        if (!session || !pid || !this.views[3].visible) {
+            return Promise.resolve();
+        }
+        this.memoryRead ??= processMemory(pid)
+            .then((memory) => {
+                if (session === this.session && formatMemory(memory) !== formatMemory(this.memory)) {
+                    this.memory = memory;
+                    this.info.refresh();
+                }
+            })
+            .finally(() => {
+                this.memoryRead = undefined;
+            });
+        return this.memoryRead;
     }
 
     /** Re-reads everything, including the full variable list. */
@@ -465,7 +560,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
         } catch {
             // Shown as stale; the next prompt updates it.
         }
-        await this.refreshState();
+        await this.refreshState(true);
     }
 
     async setShowHidden(show: boolean): Promise<void> {
@@ -475,7 +570,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
             this.hidden = [];
             this.environment.refresh();
         }
-        await this.refreshState();
+        await this.refreshState(true);
     }
 
     setFilter(filter: string): void {
