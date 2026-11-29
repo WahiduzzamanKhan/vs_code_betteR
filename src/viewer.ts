@@ -41,6 +41,18 @@ export class ViewerPanel implements vscode.Disposable {
         this.post();
     }
 
+    /** Brings the panel forward with what it already shows; the page isn't reloaded. */
+    reveal(): void {
+        if (!this.url) {
+            return;
+        }
+        if (!this.panel) {
+            this.show(this.url, this.title);
+        } else if (!this.panel.visible) {
+            this.panel.reveal(undefined, true);
+        }
+    }
+
     private post(): void {
         void this.panel?.webview.postMessage({ type: 'show', url: this.url, title: this.title });
     }
@@ -74,7 +86,8 @@ export class ViewerPanel implements vscode.Disposable {
   window.addEventListener('message', ({ data }) => {
     if (data.type !== 'show' || !data.url) return;
     document.getElementById('title').textContent = data.title;
-    frame.src = data.url;
+    // Re-assigning the same src would reload the page and lose a running app's state.
+    if (frame.getAttribute('src') !== data.url) frame.src = data.url;
   });
   vscode.postMessage({ type: 'ready' });
 </script>
