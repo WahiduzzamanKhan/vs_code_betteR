@@ -139,6 +139,9 @@ const SVG_DEVICE_PROBE = `local({
     }
 })`;
 
+/** How much of the kernel's stderr is kept to explain an early exit. */
+const STDERR_TAIL_CHARS = 4000;
+
 /**
  * One ark kernel shared by every view: the extension owns the process and its
  * connection file; the editor's language client and the terminal console both
@@ -178,6 +181,8 @@ export class Session implements vscode.Disposable {
     readonly onPromptState = this.promptStates.event;
     private consoleDocVersion = 0;
     private disposed = false;
+    /** The end of what the kernel wrote to stderr. */
+    stderrTail: () => string = () => '';
     private readonly disposables: vscode.Disposable[] = [];
 
     private constructor(
@@ -313,8 +318,19 @@ export class Session implements vscode.Disposable {
                     logFile,
                     ...kernelSettings,
                 ],
-                { cwd: cwd ?? os.homedir(), stdio: 'ignore' },
+                { cwd: cwd ?? os.homedir(), stdio: ['ignore', 'ignore', 'pipe'] },
             );
+
+            let stderrTail = '';
+            // What the kernel prints to stderr (a loader error, a startup panic)
+            // never reaches its log when ark's logger hasn't started.
+            kernel.stderr?.setEncoding('utf8');
+            kernel.stderr?.on('data', (chunk: string) => {
+                for (const line of chunk.split(/\r?\n/).filter((l) => l.trim())) {
+                    output.appendLine(`ark stderr: ${line}`);
+                }
+                stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
+            });
 
             const serverOptions: ServerOptions = {
                 command: consolePath,
@@ -335,6 +351,7 @@ export class Session implements vscode.Disposable {
             };
             const client = new LanguageClient('betteR', 'betteR (ark)', serverOptions, clientOptions);
             session = new Session(kernel, connectionFile, logFile, dir, consolePath, cwd, client, ide, htmlServer, output);
+            session.stderrTail = () => stderrTail;
             const started = session;
 
             kernel.on('exit', (code, signal) => {
@@ -368,7 +385,9 @@ export class Session implements vscode.Disposable {
 
     /** Why the kernel stopped, from its log, if it says. */
     exitReason(): string | undefined {
-        return failureReasonIn(this.logFile);
+        // Without a log entry (ark died before its logger started), the last
+        // thing it said on stderr is the best hint.
+        return failureReasonIn(this.logFile) ?? this.stderrTail().split(/\r?\n/).filter((l) => l.trim()).pop()?.trim();
     }
 
     get isRunning(): boolean {
