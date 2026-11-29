@@ -80,6 +80,31 @@ const GLOBAL_SEARCH_MAX_CELLS = 5_000_000;
 const GLOBAL_SEARCH_ID = 'betteR-global-search';
 
 /**
+ * Most block fetches one tab has with R at a time. R answers requests in
+ * order, so a longer queue would hold up the rows the user scrolled to and
+ * any sort or filter behind blocks already scrolled past.
+ */
+const MAX_FETCHES = 4;
+
+/** A block of values or row labels the grid asked for, waiting for its turn. */
+interface FetchRequest {
+    /** `d<row block>:<column block>` for values, `l<row block>` for row labels. */
+    id: string;
+    gen: number;
+    run: () => Promise<object>;
+    failed: object;
+}
+
+/** What identifies a row filter's effect, to tell whether ark already has a list. */
+function filtersKey(filters: RowFilter[]): string {
+    return JSON.stringify(filters.map((f) => [f.filter_id, f.filter_type, f.condition, f.params ?? null]));
+}
+
+function sortKey(keys: SortKey[]): string {
+    return JSON.stringify(keys.map((k) => [k.column_index, k.ascending]));
+}
+
+/**
  * The tallest canvas the grid scrolls, in px. Chromium clamps layout sizes at
  * about 33.5M px, so a canvas of rows × row height stops near 1.5M rows. A
  * taller table scrolls a canvas of this height instead, with the scroll
@@ -140,11 +165,30 @@ export class DataExplorerPanel {
     closed: string | undefined;
     /** Bumped whenever cached cell values become stale. */
     private gen = 0;
-    /** What the grid last drew (for tests): top-left cell and number of cells. */
-    lastRender: { row: number; col: number; text: string; cells: number; filterForm: boolean } | undefined;
+    /** What the grid last drew (for tests): top-left cell, its row's label and number of cells. */
+    lastRender: { row: number; col: number; text: string; label: string; cells: number; filterForm: boolean } | undefined;
     private disposed = false;
     /** The schema is posted to the webview once per load, not with every state change. */
     private schemaDirty = true;
+    /**
+     * The column filters and sort keys as the user last set them (with
+     * `search`). Changes apply here at once and reach ark in order through
+     * sync(), so quick successive changes build on each other.
+     */
+    private filters: RowFilter[] = [];
+    private sortKeys: SortKey[] = [];
+    /** What ark has, in sortKey() / filtersKey() form; undefined after a failed request. */
+    private sentSort: string | undefined;
+    private sentFilters: string | undefined;
+    /** Set while a change to the filters, sort or search waits for sync() to send it. */
+    private dirty = false;
+    /** Requests that read or change ark's state, run one at a time in order. */
+    private queue: Promise<void> = Promise.resolve();
+    /** Bumped when the tab moves to a new comm; queued changes for the old one are dropped. */
+    private epoch = 0;
+    /** Block fetches waiting for a free slot, and how many are with R. */
+    private fetchQueue: FetchRequest[] = [];
+    private fetching = 0;
 
     constructor(
         private readonly host: DataExplorerHost,
@@ -171,37 +215,65 @@ export class DataExplorerPanel {
         this.commId = commId;
         this.closed = undefined;
         this.search = '';
+        this.filters = [];
+        this.sortKeys = [];
+        this.dirty = false;
+        this.epoch++;
         this.panel.reveal(undefined, true);
         void this.load();
     }
 
-    async load(): Promise<void> {
-        try {
-            const state = await this.rpc<BackendState>('get_state');
-            const n = state.table_unfiltered_shape.num_columns;
-            const schema = await this.rpc<{ columns: ColumnSchema[] }>('get_schema', {
-                column_indices: Array.from({ length: n }, (_, i) => i),
-            });
-            this.schema = schema.columns ?? [];
-            this.schemaDirty = true;
-            this.setState(state);
-        } catch (err) {
-            this.post({ type: 'error', message: (err as Error).message });
-        }
+    load(): Promise<void> {
+        return this.enqueue(async () => {
+            try {
+                const state = await this.rpc<BackendState>('get_state');
+                const n = state.table_unfiltered_shape.num_columns;
+                const schema = await this.rpc<{ columns: ColumnSchema[] }>('get_schema', {
+                    column_indices: Array.from({ length: n }, (_, i) => i),
+                });
+                this.schema = schema.columns ?? [];
+                this.schemaDirty = true;
+                this.setState(state);
+            } catch (err) {
+                this.post({ type: 'error', message: (err as Error).message });
+            }
+        });
     }
 
     /** Re-reads ark's state (shape, filters, sort) and invalidates cached values. */
-    async refresh(): Promise<void> {
-        try {
-            this.setState(await this.rpc<BackendState>('get_state'));
-        } catch (err) {
-            this.post({ type: 'error', message: (err as Error).message });
-        }
+    refresh(): Promise<void> {
+        return this.enqueue(async () => {
+            try {
+                this.setState(await this.rpc<BackendState>('get_state'));
+            } catch (err) {
+                this.post({ type: 'error', message: (err as Error).message });
+            }
+        });
+    }
+
+    /** Runs `task` after the state requests queued before it. */
+    private enqueue(task: () => Promise<void>): Promise<void> {
+        const run = this.queue.then(task);
+        this.queue = run.catch(() => undefined);
+        return run;
     }
 
     private setState(state: BackendState): void {
         this.state = state;
         this.gen++;
+        // Fetches queued for the old view would be thrown away; the grid asks again.
+        this.fetchQueue = [];
+        if (!this.dirty) {
+            // Nothing waits to be sent, so ark's lists are the user's: take
+            // them, with ark's verdict on each filter and changes made in R.
+            const filters = state.row_filters ?? [];
+            const search = filters.find((f) => f.filter_type === 'global_search');
+            this.filters = filters.filter((f) => f.filter_type !== 'global_search');
+            this.search = typeof search?.params?.term === 'string' ? search.params.term : '';
+            this.sortKeys = (state.sort_keys ?? []).map((k) => ({ column_index: k.column_index, ascending: k.ascending }));
+            this.sentFilters = filtersKey(this.allFilters());
+            this.sentSort = sortKey(this.sortKeys);
+        }
         const schema = this.schemaDirty
             ? this.schema.map((c) => ({ name: c.column_name, type: c.type_name, display: c.type_display }))
             : undefined;
@@ -215,7 +287,7 @@ export class DataExplorerPanel {
             unfilteredRows: state.table_unfiltered_shape.num_rows,
             hasRowLabels: state.has_row_labels,
             schema,
-            sortKeys: state.sort_keys ?? [],
+            sortKeys: this.sortKeys,
             rowFilters: this.columnFilters(),
             search: this.search,
             searchRowsScanned: this.search ? state.global_search_rows_scanned : undefined,
@@ -244,16 +316,39 @@ export class DataExplorerPanel {
         return data.row_labels[0] ?? [];
     }
 
-    async sort(keys: SortKey[]): Promise<void> {
-        await this.rpc('set_sort_columns', { sort_keys: keys });
-        await this.refresh();
+    sort(keys: SortKey[]): Promise<void> {
+        this.sortKeys = keys.map((k) => ({ column_index: k.column_index, ascending: k.ascending }));
+        return this.sync();
     }
 
+    /**
+     * A click on a column header: unsorted, then ascending, descending and
+     * unsorted again. `multi` (Shift) adds the column to the sort keys instead
+     * of replacing them. Each click builds on the one before, even before ark
+     * has applied it.
+     */
+    toggleSort(column: number, multi: boolean): Promise<void> {
+        let keys = this.sortKeys.map((k) => ({ ...k }));
+        const i = keys.findIndex((k) => k.column_index === column);
+        const next = i < 0 ? true : keys[i].ascending ? false : null;
+        if (!multi) {
+            keys = next === null ? [] : [{ column_index: column, ascending: next }];
+        } else if (i < 0) {
+            keys.push({ column_index: column, ascending: true });
+        } else if (next === null) {
+            keys.splice(i, 1);
+        } else {
+            keys[i].ascending = next;
+        }
+        return this.sort(keys);
+    }
+
+    /** The column filters as the user last set them (without the global search). */
     columnFilters(): RowFilter[] {
-        return (this.state?.row_filters ?? []).filter((f) => f.filter_type !== 'global_search');
+        return this.filters;
     }
 
-    async addFilter(spec: FilterSpec): Promise<void> {
+    addFilter(spec: FilterSpec): Promise<void> {
         const filter: RowFilter = {
             filter_id: crypto.randomUUID(),
             filter_type: spec.filter_type,
@@ -261,21 +356,24 @@ export class DataExplorerPanel {
             condition: 'and',
             params: spec.params,
         };
-        await this.setFilters([...this.columnFilters(), filter]);
+        this.filters = [...this.filters, filter];
+        return this.sync();
     }
 
-    async removeFilter(id: string): Promise<void> {
-        await this.setFilters(this.columnFilters().filter((f) => f.filter_id !== id));
+    removeFilter(id: string): Promise<void> {
+        this.filters = this.filters.filter((f) => f.filter_id !== id);
+        return this.sync();
     }
 
     /** Keeps rows where any cell contains `term` (empty: no search). */
-    async setSearch(term: string): Promise<void> {
+    setSearch(term: string): Promise<void> {
         this.search = term;
-        await this.setFilters(this.columnFilters());
+        return this.sync();
     }
 
-    private async setFilters(filters: RowFilter[]): Promise<void> {
-        const all = [...filters];
+    /** The column filters plus the global search, as ark takes them. */
+    private allFilters(): RowFilter[] {
+        const all = [...this.filters];
         if (this.search) {
             all.push({ filter_id: GLOBAL_SEARCH_ID, filter_type: 'global_search', condition: 'and', params: {
                     term: this.search,
@@ -284,8 +382,59 @@ export class DataExplorerPanel {
                 },
             });
         }
-        await this.rpc('set_row_filters', { filters: all });
-        await this.refresh();
+        return all;
+    }
+
+    /**
+     * Sends the sort keys and filters to ark, after the requests queued
+     * before, and reads back its state. Changes made meanwhile are sent by
+     * this call if it hasn't started yet, so a burst of changes costs one
+     * round, and a list ark already has isn't sent again.
+     */
+    private sync(): Promise<void> {
+        this.dirty = true;
+        const epoch = this.epoch;
+        return this.enqueue(async () => {
+            if (epoch !== this.epoch) {
+                return;
+            }
+            this.dirty = false;
+            const sort = this.sortKeys;
+            const filters = this.allFilters();
+            const sortChanged = sortKey(sort) !== this.sentSort;
+            const filtersChanged = filtersKey(filters) !== this.sentFilters;
+            if (!sortChanged && !filtersChanged) {
+                return;
+            }
+            let failure: unknown;
+            try {
+                if (sortChanged) {
+                    this.sentSort = undefined;
+                    await this.rpc('set_sort_columns', { sort_keys: sort });
+                    this.sentSort = sortKey(sort);
+                }
+                if (filtersChanged && epoch === this.epoch) {
+                    this.sentFilters = undefined;
+                    await this.rpc('set_row_filters', { filters });
+                    this.sentFilters = filtersKey(filters);
+                }
+            } catch (err) {
+                failure = err;
+            }
+            if (epoch !== this.epoch) {
+                return;
+            }
+            // Also after a failure, so the grid (and, unless the user has
+            // changed something since, the lists here) show what ark has.
+            try {
+                this.setState(await this.rpc<BackendState>('get_state'));
+            } catch (err) {
+                failure ??= err;
+            }
+            if (failure) {
+                throw failure;
+            }
+        });
     }
 
     /** The cells in `range` (of the sorted, filtered table) as TSV or CSV, as ark exports them. */
@@ -378,26 +527,46 @@ export class DataExplorerPanel {
                     await this.load();
                     break;
                 case 'fetch': {
-                    const gen = this.gen;
                     const [r0, r1] = msg.rows as [number, number];
                     const [c0, c1] = msg.cols as [number, number];
-                    const values = await this.values(r0, r1, c0, c1);
-                    if (gen === this.gen) {
-                        this.post({ type: 'block', gen, key: msg.key, values });
-                    }
+                    const { gen, key } = msg;
+                    this.fetch({
+                        id: 'd' + key,
+                        gen,
+                        run: async () => ({ type: 'block', gen, key, values: await this.values(r0, r1, c0, c1) }),
+                        failed: { type: 'fetchFailed', gen, key },
+                    });
                     break;
                 }
                 case 'fetchLabels': {
-                    const gen = this.gen;
                     const [r0, r1] = msg.rows as [number, number];
-                    const labels = await this.rowLabels(r0, r1);
-                    if (gen === this.gen) {
-                        this.post({ type: 'labels', gen, block: msg.block, labels });
+                    const { gen, block } = msg;
+                    this.fetch({
+                        id: 'l' + block,
+                        gen,
+                        run: async () => ({ type: 'labels', gen, block, labels: await this.rowLabels(r0, r1) }),
+                        failed: { type: 'fetchFailed', gen, block },
+                    });
+                    break;
+                }
+                case 'visible': {
+                    // The grid scrolled on: drop the queued fetches it no longer needs.
+                    if (msg.gen !== this.gen) {
+                        break;
+                    }
+                    const wanted = new Set(msg.ids as string[]);
+                    const dropped = this.fetchQueue.filter((f) => !wanted.has(f.id)).map((f) => f.id);
+                    if (dropped.length) {
+                        this.fetchQueue = this.fetchQueue.filter((f) => wanted.has(f.id));
+                        this.post({ type: 'dropped', gen: this.gen, ids: dropped });
                     }
                     break;
                 }
                 case 'sort':
                     await this.sort(msg.keys);
+                    break;
+                case 'toggleSort':
+                    await this.toggleSort(msg.column, !!msg.multi);
                     break;
                 case 'addFilter':
                     await this.addFilter(msg.spec);
@@ -416,11 +585,45 @@ export class DataExplorerPanel {
                     break;
             }
         } catch (err) {
-            if (msg.type === 'fetch' || msg.type === 'fetchLabels') {
-                this.post({ type: 'fetchFailed', gen: this.gen, key: msg.key, block: msg.block });
-            } else {
-                void vscode.window.showErrorMessage(`Data explorer: ${(err as Error).message}`);
+            void vscode.window.showErrorMessage(`Data explorer: ${(err as Error).message}`);
+        }
+    }
+
+    /**
+     * Queues a block fetch for the grid. At most MAX_FETCHES are with R at a
+     * time; the rest wait here, where the grid can drop them once they have
+     * scrolled out of view. A fetch for an older view is dropped, and its
+     * answer (or failure) is posted only while the view is current.
+     */
+    private fetch(request: FetchRequest): void {
+        if (request.gen !== this.gen) {
+            return;
+        }
+        this.fetchQueue = this.fetchQueue.filter((f) => f.id !== request.id);
+        this.fetchQueue.push(request);
+        this.nextFetches();
+    }
+
+    private nextFetches(): void {
+        while (this.fetching < MAX_FETCHES && this.fetchQueue.length) {
+            const request = this.fetchQueue.shift()!;
+            if (request.gen !== this.gen) {
+                continue;
             }
+            this.fetching++;
+            void request
+                .run()
+                .then(
+                    (reply) => reply,
+                    () => request.failed,
+                )
+                .then((reply) => {
+                    this.fetching--;
+                    if (request.gen === this.gen) {
+                        this.post(reply);
+                    }
+                    this.nextFetches();
+                });
         }
     }
 
@@ -513,6 +716,7 @@ function html(): string {
   .c.sel { background: var(--vscode-editor-selectionBackground); }
   .c.focus { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
   .c.pending { color: transparent; }
+  .c.failed { color: var(--vscode-errorForeground); font-style: italic; text-align: left; }
   #header, #labels { position: absolute; top: 0; left: 0; z-index: 2; }
   #corner { z-index: 3; }
   .h, #corner { height: 40px; line-height: 1.25; padding: 3px 18px 3px 6px; background: var(--vscode-editorGroupHeader-tabsBackground, var(--vscode-sideBar-background)); cursor: pointer; user-select: none; font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); }
@@ -558,6 +762,11 @@ function html(): string {
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
   const HEAD_H = 40, BR = 100, BC = 20, MAX_SCROLL_HEIGHT = ${MAX_SCROLL_HEIGHT};
+  // Fetching: at most MAX_INFLIGHT blocks asked for at a time and, until the
+  // scrolling has paused for SCROLL_SETTLE ms, no more until those are
+  // answered. A failed block is asked for again RETRIES times before its
+  // cells show that it failed. No timers: an unfocused window barely runs them.
+  const MAX_INFLIGHT = 8, SCROLL_SETTLE = 100, RETRIES = 2;
   let ROW_H = 22;
   ${rowHeight}
   ${canvasRowsHeight}
@@ -583,6 +792,13 @@ function html(): string {
   let st = null;
   let widths = [], xs = [0], fitted = [], labelW = 50;
   let cache = new Map(), labels = new Map();
+  // Blocks asked for and not yet answered (or dropped), and how often a
+  // block's fetch failed, by id: 'd<row block>:<column block>' for values,
+  // 'l<row block>' for labels.
+  let inflight = new Set(), failures = new Map();
+  // The cells on screen, as render() last drew them; the blocks last reported as visible.
+  let view = null, lastVisible = '';
+  let lastScroll = 0;
   let anchor = null, focus = null, selKind = 'cells';
   let lastReport = '';
   const measure = document.createElement('canvas').getContext('2d');
@@ -653,29 +869,53 @@ function html(): string {
 
   function value(r, c) {
     const block = cache.get(Math.floor(r / BR) + ':' + Math.floor(c / BC));
-    return Array.isArray(block) ? block[c % BC][r % BR] : undefined;
+    return block ? block[c % BC][r % BR] : undefined;
   }
+
+  // A block whose fetch failed RETRIES + 1 times; it is tried again once scrolled back into view.
+  const gaveUp = (id) => (failures.get(id) || 0) > RETRIES;
 
   function rowLabel(r) {
     if (!st.hasRowLabels) return String(r + 1);
     const block = labels.get(Math.floor(r / BR));
-    return Array.isArray(block) ? block[r % BR] : '';
+    return (block && block[r % BR]) ?? '';
   }
 
-  function request(r0, r1, c0, c1) {
+  // The fetches the cells on screen need, by id, in the order to send them.
+  function wanted() {
+    const want = new Map();
+    if (!view) return want;
+    const { r0, r1, c0, c1 } = view;
     for (let rb = Math.floor(r0 / BR); rb <= Math.floor(r1 / BR); rb++) {
       const rows = [rb * BR, Math.min(st.numRows - 1, rb * BR + BR - 1)];
       for (let cb = Math.floor(c0 / BC); cb <= Math.floor(c1 / BC); cb++) {
         const key = rb + ':' + cb;
-        if (!cache.has(key)) {
-          cache.set(key, 'pending');
-          vscode.postMessage({ type: 'fetch', key, rows, cols: [cb * BC, Math.min(st.numCols - 1, cb * BC + BC - 1)] });
-        }
+        if (!cache.has(key)) want.set('d' + key, { type: 'fetch', gen: st.gen, key, rows, cols: [cb * BC, Math.min(st.numCols - 1, cb * BC + BC - 1)] });
       }
-      if (st.hasRowLabels && !labels.has(rb)) {
-        labels.set(rb, 'pending');
-        vscode.postMessage({ type: 'fetchLabels', block: rb, rows });
-      }
+      if (st.hasRowLabels && !labels.has(rb)) want.set('l' + rb, { type: 'fetchLabels', gen: st.gen, block: rb, rows });
+    }
+    return want;
+  }
+
+  // Asks for the blocks on screen. Called on every redraw, and every answer
+  // redraws, so a round that waits for the one before always goes out.
+  function fetchBlocks() {
+    if (!st) return;
+    const want = wanted();
+    for (const id of failures.keys()) if (!want.has(id)) failures.delete(id);
+    // The extension drops the requests for blocks scrolled out of view that
+    // it hasn't sent to R yet; answers that still arrive for them are kept.
+    const visible = [...want.keys()].join(',');
+    if (visible !== lastVisible && [...inflight].some((id) => !want.has(id))) {
+      lastVisible = visible;
+      vscode.postMessage({ type: 'visible', gen: st.gen, ids: [...want.keys()] });
+    }
+    if (inflight.size && performance.now() - lastScroll < SCROLL_SETTLE) return;
+    for (const [id, msg] of want) {
+      if (inflight.size >= MAX_INFLIGHT) break;
+      if (inflight.has(id) || gaveUp(id)) continue;
+      inflight.add(id);
+      vscode.postMessage(msg);
     }
   }
 
@@ -686,12 +926,13 @@ function html(): string {
     corner.style.left = sl + 'px';
     corner.style.top = stp + 'px';
     corner.style.width = labelW + 'px';
-    if (!st || !st.numCols) { cellsEl.innerHTML = headerEl.innerHTML = labelsEl.innerHTML = ''; return; }
+    if (!st || !st.numCols) { cellsEl.innerHTML = headerEl.innerHTML = labelsEl.innerHTML = ''; view = null; return; }
     const c0 = colAt(sl), c1 = colAt(sl + grid.clientWidth - labelW);
     const hasRows = st.numRows > 0;
     const r0 = Math.min(Math.max(0, Math.floor(offset / ROW_H)), Math.max(0, st.numRows - 1));
     const r1 = Math.min(st.numRows - 1, Math.floor((offset + grid.clientHeight - HEAD_H) / ROW_H) + 1);
-    if (hasRows) request(r0, r1, c0, c1);
+    view = hasRows ? { r0, r1, c0, c1 } : null;
+    fetchBlocks();
     const sel = range();
     const keys = st.sortKeys;
     let h = '';
@@ -716,11 +957,13 @@ function html(): string {
       for (let c = c0; c <= c1; c++) {
         const v = value(r, c);
         const special = typeof v === 'number';
-        const text = v === undefined ? '' : special ? SPECIAL[v] ?? '?' : v;
+        const lost = v === undefined && gaveUp('d' + Math.floor(r / BR) + ':' + Math.floor(c / BC));
+        const text = lost ? "couldn't load" : v === undefined ? '' : special ? SPECIAL[v] ?? '?' : v;
         let cls = 'c';
         if (NUMERIC.has((st.schema[c] || {}).display)) cls += ' n';
         if (special) cls += ' s';
-        if (v === undefined) cls += ' pending';
+        if (lost) cls += ' failed';
+        else if (v === undefined) cls += ' pending';
         if (rowSel && c >= sel.c0 && c <= sel.c1) cls += ' sel';
         if (focus && focus.r === r && focus.c === c) cls += ' focus';
         cells += '<div class="' + cls + '" style="left:' + (labelW + xs[c]) + 'px;top:' + top + 'px;width:' + widths[c] + 'px" title="' + esc(text) + '">' + esc(text) + '</div>';
@@ -731,7 +974,7 @@ function html(): string {
     labelsEl.innerHTML = ls;
     const v = hasRows ? value(r0, c0) : undefined;
     const report = {
-      row: r0, col: c0, text: v === undefined ? '' : typeof v === 'number' ? SPECIAL[v] : v, cells: count,
+      row: r0, col: c0, text: v === undefined ? '' : typeof v === 'number' ? SPECIAL[v] : v, label: hasRows ? rowLabel(r0) : '', cells: count,
       filterForm: getComputedStyle($('popover')).display !== 'none',
     };
     const key = JSON.stringify(report);
@@ -744,7 +987,7 @@ function html(): string {
   // Redraws happen right away, not on an animation frame: an unfocused window
   // throttles frames (and timers) almost to a stop, which would leave fetched
   // values undrawn. Messages and scroll events still arrive promptly.
-  grid.addEventListener('scroll', render);
+  grid.addEventListener('scroll', () => { lastScroll = performance.now(); render(); });
   new ResizeObserver(render).observe(grid);
   // The probe's height follows the editor font size, which sets ROW_H.
   new ResizeObserver(() => { layout(); render(); }).observe($('probe'));
@@ -786,7 +1029,7 @@ function html(): string {
   function setState(next) {
     const sameSchema = !!st && (!next.schema || (st.schema.length === next.schema.length && st.schema.every((c, i) => c.name === next.schema[i].name)));
     if (!next.schema) next.schema = st ? st.schema : [];
-    if (!st || next.gen !== st.gen) { cache = new Map(); labels = new Map(); }
+    if (!st || next.gen !== st.gen) { cache = new Map(); labels = new Map(); inflight = new Set(); failures = new Map(); lastVisible = ''; }
     st = next;
     if (!sameSchema) {
       widths = st.schema.map((c) => Math.min(300, Math.ceil(Math.max(textWidth(c.name, true), textWidth(c.type)) + 34)));
@@ -885,17 +1128,6 @@ function html(): string {
   });
   $('clearSort').onclick = () => vscode.postMessage({ type: 'sort', keys: [] });
 
-  function toggleSort(c, multi) {
-    let keys = st.sortKeys.map((k) => ({ ...k }));
-    const i = keys.findIndex((k) => k.column_index === c);
-    const next = i < 0 ? true : keys[i].ascending ? false : null;
-    if (!multi) keys = next === null ? [] : [{ column_index: c, ascending: next }];
-    else if (i < 0) keys.push({ column_index: c, ascending: true });
-    else if (next === null) keys.splice(i, 1);
-    else keys[i].ascending = next;
-    vscode.postMessage({ type: 'sort', keys });
-  }
-
   // Selection and copy
   function updateCopy() {
     const none = !range();
@@ -943,7 +1175,7 @@ function html(): string {
     if (h) {
       const c = +h.dataset.c;
       if (e.metaKey || e.ctrlKey) select(0, c, e.shiftKey, 'cols');
-      else toggleSort(c, e.shiftKey);
+      else vscode.postMessage({ type: 'toggleSort', column: c, multi: e.shiftKey });
       return;
     }
     if (target === corner || corner.contains(target)) { anchor = { r: 0, c: 0 }; focus = { r: 0, c: 0 }; selKind = 'all'; updateCopy(); render(); return; }
@@ -1007,19 +1239,33 @@ function html(): string {
         break;
       case 'block':
         if (!st || data.gen !== st.gen) return;
+        inflight.delete('d' + data.key);
+        failures.delete('d' + data.key);
         cache.set(data.key, data.values);
         autoFit(+data.key.split(':')[1], data.values);
         render();
         break;
       case 'labels':
         if (!st || data.gen !== st.gen) return;
+        inflight.delete('l' + data.block);
+        failures.delete('l' + data.block);
         labels.set(data.block, data.labels);
         fitLabels(data.labels);
         render();
         break;
-      case 'fetchFailed':
-        if (data.key) cache.set(data.key, 'failed');
-        if (data.block !== undefined) labels.set(data.block, []);
+      case 'fetchFailed': {
+        // A failure for an older view says nothing about this one.
+        if (!st || data.gen !== st.gen) return;
+        const id = data.key !== undefined ? 'd' + data.key : 'l' + data.block;
+        inflight.delete(id);
+        failures.set(id, (failures.get(id) || 0) + 1);
+        render();
+        break;
+      }
+      case 'dropped':
+        if (!st || data.gen !== st.gen) return;
+        for (const id of data.ids) inflight.delete(id);
+        fetchBlocks();
         break;
       case 'closed':
         if (st) st.closed = data.message;
