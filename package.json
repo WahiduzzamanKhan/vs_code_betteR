@@ -496,6 +496,7 @@
   "scripts": {
     "clean": "node -e \"require('fs').rmSync('out', { recursive: true, force: true })\"",
     "compile": "npm run clean && tsc -p .",
+    "lint": "npm --prefix lint exec -- eslint -c lint/eslint.config.mjs",
     "watch": "tsc -p . --watch",
     "test": "npm run compile && node ./out/test/runTest.js",
     "vscode:prepublish": "npm run compile",
@@ -507,7 +508,7 @@
   "devDependencies": {
     "@types/mocha": "^10.0.10",
     "@types/node": "^22.20.5",
-    "@types/vscode": "~1.91.0",
+    "@types/vscode": "~1.106.0",
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^4.1.1",
     "mocha": "^11.8.0",

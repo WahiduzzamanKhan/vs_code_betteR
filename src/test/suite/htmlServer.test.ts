@@ -162,7 +162,7 @@ suite('betteR help panel: reserved characters in a topic URL', () => {
             const topic = `http://127.0.0.1:${port}/library/NULL/help/%25%3E%25`;
             await help.show(topic);
             assert.ok(help.current);
-            assert.ok(help.current!.endsWith('/library/NULL/help/%25%3E%25'), help.current);
+            assert.ok(help.current.endsWith('/library/NULL/help/%25%3E%25'), help.current);
             // The page loads through the relay, with the same path upstream.
             const deadline = Date.now() + 20_000;
             while (!seen.length && Date.now() < deadline) {
@@ -170,7 +170,7 @@ suite('betteR help panel: reserved characters in a topic URL', () => {
             }
             assert.ok(seen.includes('/library/NULL/help/%25%3E%25'), `upstream saw ${JSON.stringify(seen)}`);
             // The browser reports the same address back: no second entry.
-            const again = help.current!;
+            const again = help.current;
             await help.show(topic);
             assert.strictEqual(help.history.length, 1);
             assert.strictEqual(help.current, again);

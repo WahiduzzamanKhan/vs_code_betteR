@@ -204,6 +204,24 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
 
+  # ESLint (typed rules, see lint/eslint.config.mjs). The compile runs in the test job.
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm --prefix lint ci
+
+      - run: npm run lint
+
   # Packages the VSIX on every push and pull request, not only on a release tag,
   # and checks what is in it. One VSIX serves every OS.
   vsix:

@@ -67,7 +67,7 @@ suite('betteR: one live R session shared by console and editor', () => {
             (l) => l.includes('mpg'),
         );
         for (const col of ['mpg', 'cyl', 'hp', 'carb']) {
-            assert.ok(labels.includes(col), `missing ${col} in ${labels}`);
+            assert.ok(labels.includes(col), `missing ${col} in ${String(labels)}`);
         }
     });
 
@@ -144,7 +144,7 @@ suite('betteR: one live R session shared by console and editor', () => {
             return send(msg, deadline);
         };
         const client = (session as unknown as { client: { sendRequest(...args: unknown[]): Promise<unknown> } }).client;
-        const sendRequest = client.sendRequest;
+        const sendRequest = client.sendRequest.bind(client);
         client.sendRequest = () => Promise.reject(new Error('request timed out'));
         try {
             const onMessage = (msg: object) => (session as unknown as { onIdeMessage(msg: object): void }).onIdeMessage(msg);

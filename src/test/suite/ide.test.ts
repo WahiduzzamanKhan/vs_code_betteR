@@ -47,7 +47,7 @@ suite('betteR IDE channel: requests with a deadline', () => {
                     'the withdrawn request and the one past its deadline are dropped',
                 );
                 const [list, execute] = received;
-                assert.ok(typeof list.timeout_ms === 'number' && list.timeout_ms > 0 && list.timeout_ms <= 60_000, `timeout_ms ${list.timeout_ms}`);
+                assert.ok(typeof list.timeout_ms === 'number' && list.timeout_ms > 0 && list.timeout_ms <= 60_000, `timeout_ms ${String(list.timeout_ms)}`);
                 assert.strictEqual(execute.timeout_ms, undefined, 'a message without a deadline has no timeout');
             } finally {
                 socket.destroy();

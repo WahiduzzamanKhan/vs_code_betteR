@@ -6,7 +6,7 @@ suite('betteR: kernel launch helpers', () => {
         for (let i = 0; i < 20; i++) {
             const ports = await freePorts(5);
             assert.strictEqual(ports.length, 5);
-            assert.strictEqual(new Set(ports).size, 5, `duplicate in ${ports}`);
+            assert.strictEqual(new Set(ports).size, 5, `duplicate in ${ports.join(', ')}`);
             assert.ok(ports.every((p) => p > 0 && p < 65536));
         }
     });

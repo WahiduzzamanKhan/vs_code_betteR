@@ -26,7 +26,7 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
     const output = vscode.window.createOutputChannel('betteR', { log: true });
     const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
     status.command = 'betteR.selectRVersion';
-    const explorer = new EnvironmentExplorer();
+    const explorer = new EnvironmentExplorer(output);
     context.subscriptions.push(output, status, explorer, trackConsoleFocus());
 
     const setStatus = (text: string, tooltip: string) => {
@@ -34,6 +34,22 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
         status.tooltip = tooltip;
         status.show();
     };
+
+    /**
+     * Registers a command. Every failure is logged and shown as `betteR: …`.
+     * A session that failed to start was already reported, so `withSession`
+     * doesn't pass that failure on.
+     */
+    const command = <A extends unknown[]>(id: string, run: (...args: A) => unknown): vscode.Disposable =>
+        vscode.commands.registerCommand(id, async (...args: unknown[]) => {
+            try {
+                await run(...(args as A));
+            } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                output.error(`${id}: ${message}`);
+                void vscode.window.showErrorMessage(`betteR: ${message}`);
+            }
+        });
 
     const onUnexpectedExit = (session: Session, code: number | null, signal: NodeJS.Signals | null) => {
         if (active === session) {
@@ -43,7 +59,7 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
             // R quit (`q()`): not a crash, so no reason, warning or kept log.
             setStatus('$(debug-disconnect) R', 'R session ended');
             explorer.attach(undefined);
-            output.appendLine('R session ended.');
+            output.info('R session ended.');
             void vscode.window
                 .showInformationMessage('The R session ended.', 'Restart R')
                 .then((choice) => choice && vscode.commands.executeCommand('betteR.restart'));
@@ -54,7 +70,7 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
         setStatus('$(debug-disconnect) R', reason ? `R session ended: ${reason}` : 'R session ended');
         explorer.attach(undefined);
         if (reason) {
-            output.appendLine(`R session ended: ${reason}`);
+            output.error(`R session ended: ${reason}`);
         }
         void vscode.window
             .showWarningMessage(reason ? `The R session ended: ${reason}` : 'The R session ended.', 'Restart R')
@@ -85,7 +101,7 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
             },
             (err: Error) => {
                 setStatus('$(error) R', err.message);
-                output.appendLine(`Failed to start R session: ${err.message}`);
+                output.error(`Failed to start R session: ${err.message}`);
                 if (err instanceof ConsoleNeeded) {
                     void offerInstall(err.message, err.kind);
                 } else {
@@ -215,9 +231,9 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
     };
 
     context.subscriptions.push(
-        vscode.commands.registerCommand('betteR.openConsole', withSession((s) => s.openConsole())),
-        vscode.commands.registerCommand('betteR.showPlots', withSession((s) => s.plots.show())),
-        vscode.commands.registerCommand(
+        command('betteR.openConsole', withSession((s) => s.openConsole())),
+        command('betteR.showPlots', withSession((s) => s.plots.show())),
+        command(
             'betteR.helpAtCursor',
             withSession(async (s) => {
                 const editor = vscode.window.activeTextEditor;
@@ -236,8 +252,8 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
                 }
             }),
         ),
-        vscode.commands.registerCommand('betteR.clearPlots', withSession((s) => s.plots.confirmClear())),
-        vscode.commands.registerCommand(
+        command('betteR.clearPlots', withSession((s) => s.plots.confirmClear())),
+        command(
             'betteR.showViewer',
             withSession((s) => {
                 if (s.viewer.url) {
@@ -250,26 +266,20 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
             }),
         ),
         // A failed start was already shown; it isn't the command failing.
-        vscode.commands.registerCommand('betteR.restart', async () => {
+        command('betteR.restart', async () => {
             await restart().catch(() => undefined);
         }),
-        vscode.commands.registerCommand('betteR.selectRVersion', selectRVersion),
-        vscode.commands.registerCommand('betteR.env.refresh', () => explorer.refresh()),
-        vscode.commands.registerCommand('betteR.env.clear', () => explorer.clear()),
-        vscode.commands.registerCommand('betteR.env.filter', () => explorer.promptFilter()),
-        vscode.commands.registerCommand('betteR.env.clearFilter', () => explorer.setFilter('')),
-        vscode.commands.registerCommand('betteR.env.showHidden', () => explorer.setShowHidden(true)),
-        vscode.commands.registerCommand('betteR.env.hideHidden', () => explorer.setShowHidden(false)),
-        vscode.commands.registerCommand('betteR.env.remove', (node: EnvNode, selected?: EnvNode[]) =>
+        command('betteR.selectRVersion', selectRVersion),
+        command('betteR.env.refresh', () => explorer.refresh()),
+        command('betteR.env.clear', () => explorer.clear()),
+        command('betteR.env.filter', () => explorer.promptFilter()),
+        command('betteR.env.clearFilter', () => explorer.setFilter('')),
+        command('betteR.env.showHidden', () => explorer.setShowHidden(true)),
+        command('betteR.env.hideHidden', () => explorer.setShowHidden(false)),
+        command('betteR.env.remove', (node: EnvNode, selected?: EnvNode[]) =>
             node && explorer.remove(selected?.includes(node) ? selected : [node])),
-        vscode.commands.registerCommand('betteR.env.viewData', async (node: EnvNode) => {
-            try {
-                await explorer.view(node);
-            } catch (err) {
-                void vscode.window.showErrorMessage(`betteR: ${(err as Error).message}`);
-            }
-        }),
-        vscode.commands.registerCommand(
+        command('betteR.env.viewData', (node: EnvNode) => explorer.view(node)),
+        command(
             'betteR.env.print',
             withSession((s, node: EnvNode) => {
                 const expr = node && rExpression(node);
@@ -278,7 +288,7 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
                 }
             }),
         ),
-        vscode.commands.registerCommand(
+        command(
             'betteR.env.str',
             withSession((s, node: EnvNode) => {
                 const expr = node && rExpression(node);
@@ -287,13 +297,13 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
                 }
             }),
         ),
-        vscode.commands.registerCommand('betteR.env.copy', async (node: EnvNode) => {
+        command('betteR.env.copy', async (node: EnvNode) => {
             const text = node && EnvironmentExplorer.copyText(node);
             if (text) {
                 await vscode.env.clipboard.writeText(text);
             }
         }),
-        vscode.commands.registerCommand(
+        command(
             'betteR.runSelection',
             withSession(async (s) => {
                 const editor = vscode.window.activeTextEditor;

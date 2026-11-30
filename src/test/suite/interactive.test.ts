@@ -40,7 +40,7 @@ suite('betteR interactive output: htmlwidgets, viewer and web apps', () => {
         await waitFor('interactive plot in history', () => session.plots.plots.length, (n) => n === before + 1);
         const entry = session.plots.current!;
         assert.ok(entry.html, 'entry is a live page, not an image');
-        assert.strictEqual(entry.html!.title, 'plotly');
+        assert.strictEqual(entry.html.title, 'plotly');
         assert.ok(session.plots.isVisible);
         await waitFor('widget JavaScript to run in the pane', pinged(session, 'plot'), (ok) => ok);
 

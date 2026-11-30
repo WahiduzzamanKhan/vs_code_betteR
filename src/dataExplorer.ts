@@ -200,7 +200,7 @@ export class DataExplorerPanel {
             'betteR.dataExplorer',
             title,
             { viewColumn: vscode.ViewColumn.Active, preserveFocus: true },
-            { enableScripts: true, retainContextWhenHidden: true },
+            { enableScripts: true, localResourceRoots: [], retainContextWhenHidden: true },
         );
         this.panel.webview.html = html();
         this.panel.webview.onDidReceiveMessage((msg) => void this.onMessage(msg));
@@ -406,7 +406,7 @@ export class DataExplorerPanel {
             if (!sortChanged && !filtersChanged) {
                 return;
             }
-            let failure: unknown;
+            let failure: Error | undefined;
             try {
                 if (sortChanged) {
                     this.sentSort = undefined;
@@ -419,7 +419,7 @@ export class DataExplorerPanel {
                     this.sentFilters = filtersKey(filters);
                 }
             } catch (err) {
-                failure = err;
+                failure = err instanceof Error ? err : new Error(String(err));
             }
             if (epoch !== this.epoch) {
                 return;
@@ -429,7 +429,7 @@ export class DataExplorerPanel {
             try {
                 this.setState(await this.rpc<BackendState>('get_state'));
             } catch (err) {
-                failure ??= err;
+                failure ??= err instanceof Error ? err : new Error(String(err));
             }
             if (failure) {
                 throw failure;
@@ -520,6 +520,8 @@ export class DataExplorerPanel {
         }
     }
 
+    // The grid's messages are untyped JSON from the webview; each case narrows its own fields.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     private async onMessage(msg: { type: string; [key: string]: any }): Promise<void> {
         try {
             switch (msg.type) {
@@ -585,7 +587,7 @@ export class DataExplorerPanel {
                     break;
             }
         } catch (err) {
-            void vscode.window.showErrorMessage(`Data explorer: ${(err as Error).message}`);
+            void vscode.window.showErrorMessage(`betteR: ${(err as Error).message}`);
         }
     }
 
@@ -768,10 +770,10 @@ function html(): string {
   // cells show that it failed. No timers: an unfocused window barely runs them.
   const MAX_INFLIGHT = 8, SCROLL_SETTLE = 100, RETRIES = 2;
   let ROW_H = 22;
-  ${rowHeight}
-  ${canvasRowsHeight}
-  ${rowsTop}
-  ${scrollTopFor}
+  ${rowHeight.toString()}
+  ${canvasRowsHeight.toString()}
+  ${rowsTop.toString()}
+  ${scrollTopFor.toString()}
   const $ = (id) => document.getElementById(id);
   const grid = $('grid'), canvas = $('canvas'), cellsEl = $('cells'), headerEl = $('header'), labelsEl = $('labels'), corner = $('corner');
   const SPECIAL = { 0: 'NULL', 1: 'NA', 2: 'NaN', 10: 'Inf', 11: '-Inf' };

@@ -27,7 +27,7 @@ suite('betteR environment explorer: the live session in the side bar', () => {
         const node = await waitFor('env_df in the explorer', () => varNamed(envRoots(), 'env_df'), (n) => !!n);
         assert.strictEqual(node!.variable.kind, 'table');
         assert.ok(node!.variable.has_children);
-        const columns = (await explorer.environment.getChildren(node)) as EnvNode[];
+        const columns = await explorer.environment.getChildren(node);
         assert.deepStrictEqual(
             columns.map((c) => c.type === 'var' && c.variable.display_name),
             ['a', 'b'],
@@ -67,7 +67,7 @@ suite('betteR environment explorer: the live session in the side bar', () => {
             assert.deepStrictEqual(names.sort(), ['flt_alpha', 'flt_beta']);
             // Matching objects still expand in full.
             const beta = varNamed(envRoots(), 'flt_beta')!;
-            assert.strictEqual(((await explorer.environment.getChildren(beta)) as EnvNode[]).length, 1);
+            assert.strictEqual((await explorer.environment.getChildren(beta)).length, 1);
             // New objects are filtered as they arrive. One top-level
             // expression, so both come in the same update from ark: the
             // console runs `a; b` as two requests, each with its own update.
@@ -92,7 +92,7 @@ suite('betteR environment explorer: the live session in the side bar', () => {
         );
         const stats = search.find((n) => n.type === 'search' && n.name === 'package:stats')!;
         assert.match((stats as { version: string }).version, /^\d+\.\d+\.\d+$/);
-        const objects = (await explorer.searchPath.getChildren(stats)) as EnvNode[];
+        const objects = await explorer.searchPath.getChildren(stats);
         assert.ok(objects.some((o) => o.type === 'object' && o.name === 'sd'), 'stats exports sd');
 
         const namespaces = explorer.namespaces.getChildren() as EnvNode[];
@@ -118,12 +118,12 @@ suite('betteR environment explorer: the live session in the side bar', () => {
             // The most recent attach comes first on the search path.
             const [newer, older] = entries.filter((n) => n.type === 'search' && n.name === 'dup_env');
             const objects = async (node: EnvNode) =>
-                ((await explorer.searchPath.getChildren(node)) as EnvNode[]).flatMap((o) => (o.type === 'object' ? [o.name] : []));
+                (await explorer.searchPath.getChildren(node)).flatMap((o) => (o.type === 'object' ? [o.name] : []));
             assert.deepStrictEqual(await objects(newer), ['dup_second']);
             assert.deepStrictEqual(await objects(older), ['dup_first']);
             // Code that refers to an object reaches the right entry too.
-            const [second] = (await explorer.searchPath.getChildren(newer)) as EnvNode[];
-            const [first] = (await explorer.searchPath.getChildren(older)) as EnvNode[];
+            const [second] = (await explorer.searchPath.getChildren(newer));
+            const [first] = (await explorer.searchPath.getChildren(older));
             assert.strictEqual(await session.evaluate(rExpression(second)!), 2);
             assert.strictEqual(await session.evaluate(rExpression(first)!), 1);
         } finally {
@@ -251,7 +251,7 @@ suite('betteR environment explorer: the live session in the side bar', () => {
             async () => (await explorer.refresh(), varNamed(envRoots(), '.env_hidden')),
             (n) => !!n,
         );
-        assert.strictEqual(((await explorer.environment.getChildren(hidden)) as EnvNode[]).length, 2);
+        assert.strictEqual((await explorer.environment.getChildren(hidden)).length, 2);
 
         const confirm = vscode.window.showWarningMessage;
         (vscode.window as { showWarningMessage: unknown }).showWarningMessage = async () => 'Remove';
@@ -300,7 +300,7 @@ suite('betteR environment explorer: the live session in the side bar', () => {
     test('expanding an object with more than 1000 parts ends in a "… N more" node', async () => {
         session.execute('env_big <- as.numeric(1:1500); env_edge <- as.numeric(1:1000)');
         const big = await waitFor('env_big listed', () => varNamed(envRoots(), 'env_big'), (n) => !!n);
-        const children = (await explorer.environment.getChildren(big)) as EnvNode[];
+        const children = await explorer.environment.getChildren(big);
         assert.strictEqual(children.length, 1001);
         const more = children[1000];
         assert.deepStrictEqual(more, { type: 'more', count: 500 });
@@ -308,7 +308,7 @@ suite('betteR environment explorer: the live session in the side bar', () => {
 
         // Exactly 1000 parts are all shown, with no marker.
         const edge = await waitFor('env_edge listed', () => varNamed(envRoots(), 'env_edge'), (n) => !!n);
-        const all = (await explorer.environment.getChildren(edge)) as EnvNode[];
+        const all = await explorer.environment.getChildren(edge);
         assert.strictEqual(all.length, 1000);
         assert.ok(all.every((n) => n.type === 'var'));
         session.execute('rm(env_big, env_edge)');
@@ -318,7 +318,7 @@ suite('betteR environment explorer: the live session in the side bar', () => {
         assert.ok(!(await session.evaluate<string[]>('search()')).includes('package:splines'), 'splines starts detached');
         await explorer.refreshState();
         // Holds the first state read until released, as when R takes a while to answer.
-        const original = session.evaluate;
+        const original = session.evaluate.bind(session);
         let release!: () => void;
         const gate = new Promise<void>((resolve) => (release = resolve));
         let held = false;
