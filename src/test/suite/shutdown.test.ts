@@ -131,6 +131,55 @@ suite('betteR: shutting R down', () => {
         assert.strictEqual(await (await api.ready()).evaluate<number>('1 + 1'), 2, 'R starts again with the real kernel');
     });
 
+    test('a kernel that quits with code 0 is a normal end: no warning, and its directory is removed', async function () {
+        if (process.platform === 'win32' || process.env.BETTER_TEST_EXTENSION) {
+            this.skip(); // A shell script stands in for ark; vscode.window is only patched in this repo's extension.
+        }
+        this.timeout(120_000);
+        const api = await extensionApi();
+        const fakeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'better-fake-ark-'));
+        const fake = path.join(fakeDir, 'ark.sh');
+        fs.writeFileSync(
+            fake,
+            [
+                '#!/bin/sh',
+                'while [ $# -gt 0 ]; do [ "$1" = --log ] && log=$2; shift; done',
+                `printf '%s' "$log" > '${fakeDir}/log-path'`,
+                // An unrelated ERROR line: after q() it must not be shown as the reason.
+                `printf '  2026-11-21T09:49:01.429974Z ERROR  something non-fatal\\n' > "$log"`,
+                'sleep 1',
+                'exit 0',
+                '',
+            ].join('\n'),
+            { mode: 0o755 },
+        );
+        const config = vscode.workspace.getConfiguration('betteR');
+        const warnings: string[] = [];
+        const showWarningMessage = vscode.window.showWarningMessage;
+        (vscode.window as { showWarningMessage: unknown }).showWarningMessage = (message: string) => {
+            warnings.push(message);
+            return Promise.resolve(undefined);
+        };
+        let dir = '';
+        try {
+            await config.update('arkPath', fake, vscode.ConfigurationTarget.Workspace);
+            void vscode.commands.executeCommand('betteR.restart').then(undefined, () => undefined);
+            await waitFor('the stand-in kernel to start', () => fs.existsSync(path.join(fakeDir, 'log-path')), (ok) => ok, 60_000);
+            dir = path.dirname(fs.readFileSync(path.join(fakeDir, 'log-path'), 'utf8'));
+            await waitFor('the session directory to be removed', () => fs.existsSync(dir), (exists) => !exists, 30_000);
+            assert.deepStrictEqual(warnings, [], 'a normal quit is not a crash');
+        } finally {
+            (vscode.window as { showWarningMessage: unknown }).showWarningMessage = showWarningMessage;
+            await config.update('arkPath', undefined, vscode.ConfigurationTarget.Workspace);
+            if (dir && path.basename(dir).startsWith('better-vscode-')) {
+                fs.rmSync(dir, { recursive: true, force: true });
+            }
+            fs.rmSync(fakeDir, { recursive: true, force: true });
+        }
+        await vscode.commands.executeCommand('betteR.restart');
+        assert.strictEqual(await (await api.ready()).evaluate<number>('1 + 1'), 2, 'R starts again with the real kernel');
+    });
+
     test('overlapping restarts leave one R session, not orphans', async () => {
         const api = await extensionApi();
         const before = await api.ready();
@@ -149,8 +198,10 @@ suite('betteR: shutting R down', () => {
     test('a kernel that cannot run fails the start cleanly, and R starts once it is fixed', async function () {
         this.timeout(120_000);
         const api = await extensionApi();
-        // Passes the existence check, but can't be run.
-        const notAProgram = fs.mkdtempSync(path.join(os.tmpdir(), 'better-not-ark-'));
+        // Passes the is-a-file check, but can't be run.
+        const notAProgramDir = fs.mkdtempSync(path.join(os.tmpdir(), 'better-not-ark-'));
+        const notAProgram = path.join(notAProgramDir, 'ark');
+        fs.writeFileSync(notAProgram, 'not a program', { mode: 0o644 });
         const sessionDirs = () => new Set(fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('better-vscode-')));
         const config = vscode.workspace.getConfiguration('betteR');
         try {
@@ -170,12 +221,33 @@ suite('betteR: shutting R down', () => {
             assert.deepStrictEqual(await settledKernels(0), [], 'no R kernel should be running');
         } finally {
             await config.update('arkPath', undefined, vscode.ConfigurationTarget.Workspace);
-            fs.rmSync(notAProgram, { recursive: true, force: true });
+            fs.rmSync(notAProgramDir, { recursive: true, force: true });
         }
         // No Restart: the next request for R starts it again.
         const session = await api.ready();
         assert.strictEqual(await session.evaluate<number>('1 + 1'), 2);
         assert.deepStrictEqual(await settledKernels(), [session.kernel.pid]);
+    });
+
+    test('a directory as betteR.arkPath is refused like a missing ark, with the console\'s wording', async function () {
+        this.timeout(60_000);
+        const api = await extensionApi();
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'better-ark-dir-'));
+        const config = vscode.workspace.getConfiguration('betteR');
+        try {
+            await config.update('arkPath', dir, vscode.ConfigurationTarget.Workspace);
+            await vscode.commands.executeCommand('betteR.restart');
+            const failure = await api.ready().then(
+                () => 'started',
+                (err: Error) => err.message,
+            );
+            assert.match(failure, /ark binary not found at /);
+        } finally {
+            await config.update('arkPath', undefined, vscode.ConfigurationTarget.Workspace);
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+        const session = await api.ready();
+        assert.strictEqual(await session.evaluate<number>('1 + 1'), 2);
     });
 
     test('Windows memory comes from tasklist, in any locale', () => {

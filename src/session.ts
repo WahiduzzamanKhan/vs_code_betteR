@@ -32,16 +32,31 @@ function rVariables(env: NodeJS.ProcessEnv | undefined): Record<string, string> 
     return out;
 }
 
-function freePort(): Promise<number> {
-    return new Promise((resolve, reject) => {
-        const server = net.createServer();
-        server.unref();
-        server.on('error', reject);
-        server.listen(0, '127.0.0.1', () => {
-            const { port } = server.address() as net.AddressInfo;
-            server.close(() => resolve(port));
-        });
-    });
+/**
+ * `count` distinct free ports. All the listeners are open at once and closed
+ * together, so no two of them can be the same port (as jupyter_client does).
+ */
+export async function freePorts(count: number): Promise<number[]> {
+    const servers: net.Server[] = [];
+    try {
+        for (let i = 0; i < count; i++) {
+            const server = net.createServer();
+            server.unref();
+            servers.push(server);
+            await new Promise<void>((resolve, reject) => {
+                server.once('error', reject);
+                server.listen(0, '127.0.0.1', resolve);
+            });
+        }
+        return servers.map((s) => (s.address() as net.AddressInfo).port);
+    } finally {
+        await Promise.all(servers.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
+    }
+}
+
+/** Whether a kernel exit is a normal one (`q()`, end of input): code 0, not a signal. */
+export function endedCleanly(code: number | null, signal: NodeJS.Signals | null): boolean {
+    return code === 0 && signal === null;
 }
 
 /**
@@ -294,7 +309,7 @@ export class Session implements vscode.Disposable {
     static async start(
         context: vscode.ExtensionContext,
         output: vscode.LogOutputChannel,
-        onUnexpectedExit: (session: Session) => void,
+        onUnexpectedExit: (session: Session, code: number | null, signal: NodeJS.Signals | null) => void,
     ): Promise<Session> {
         // `better` is the console and, in `--kernel` mode, the R kernel (ark is
         // built in). Dev layout: the betteR repo next to this one.
@@ -306,8 +321,8 @@ export class Session implements vscode.Disposable {
         );
         // Optional: a separate ark build instead of the built-in kernel.
         const arkOverride = vscode.workspace.getConfiguration('betteR').get<string>('arkPath');
-        if (arkOverride && !fs.existsSync(arkOverride)) {
-            throw new Error(`ark not found at ${arkOverride}`);
+        if (arkOverride && !existingFile(arkOverride)) {
+            throw new Error(`ark binary not found at ${arkOverride}`);
         }
         const [kernelCommand, kernelArgs] = arkOverride ? [arkOverride, []] : [consolePath, ['--kernel']];
         // Installed separately, so it may be from an older release.
@@ -321,12 +336,13 @@ export class Session implements vscode.Disposable {
         try {
             const connectionFile = path.join(dir, 'kernel.json');
             const logFile = path.join(dir, 'ark.log');
+            const [shell_port, iopub_port, stdin_port, control_port, hb_port] = await freePorts(5);
             const info = {
-                shell_port: await freePort(),
-                iopub_port: await freePort(),
-                stdin_port: await freePort(),
-                control_port: await freePort(),
-                hb_port: await freePort(),
+                shell_port,
+                iopub_port,
+                stdin_port,
+                control_port,
+                hb_port,
                 ip: '127.0.0.1',
                 key: crypto.randomBytes(16).toString('hex'),
                 transport: 'tcp',
@@ -407,7 +423,7 @@ export class Session implements vscode.Disposable {
             kernel.on('exit', (code, signal) => {
                 output.appendLine(`ark exited (code ${code}, signal ${signal})`);
                 if (!started.disposed) {
-                    onUnexpectedExit(started);
+                    onUnexpectedExit(started, code, signal);
                 }
             });
             // A kernel that can't be run (missing, not executable, a
@@ -435,6 +451,10 @@ export class Session implements vscode.Disposable {
 
     /** Why the kernel stopped, from its log, if it says. */
     exitReason(): string | undefined {
+        if (this.kernel.exitCode === 0 && this.kernel.signalCode === null) {
+            // A normal quit: whatever ERROR the log holds isn't why R ended.
+            return undefined;
+        }
         // Without a log entry (ark died before its logger started), the last
         // thing it said on stderr is the best hint.
         return failureReasonIn(this.logFile) ?? this.stderrTail().split(/\r?\n/).filter((l) => l.trim()).pop()?.trim();
@@ -944,9 +964,11 @@ export class Session implements vscode.Disposable {
         clearTimeout(this.detachTimer);
         // Stop R first: VS Code allows deactivation very little time, and
         // nothing else here may get to run before the extension host exits.
-        const crashed = !this.isRunning;
-        const exited = crashed ? Promise.resolve() : new Promise((resolve) => this.kernel.once('exit', resolve));
-        if (!crashed) {
+        const wasRunning = this.isRunning;
+        // A kernel that ended on its own with code 0 quit normally (`q()`): not a crash.
+        const crashed = !wasRunning && !endedCleanly(this.kernel.exitCode, this.kernel.signalCode);
+        const exited = !wasRunning ? Promise.resolve() : new Promise((resolve) => this.kernel.once('exit', resolve));
+        if (wasRunning) {
             this.requestShutdown();
         }
         if (this.debugSession) {
@@ -978,6 +1000,7 @@ export class Session implements vscode.Disposable {
             if (crashed && fs.existsSync(this.logFile)) {
                 // Kernel died on its own: keep its log for diagnosis.
                 fs.rmSync(this.connectionFile, { force: true });
+                fs.rmSync(this.connectionFile.replace(/\.json$/, '.startup.jsonl'), { force: true });
                 this.output.appendLine(`ark log kept at ${this.logFile}`);
             } else {
                 fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 3 });
