@@ -20,6 +20,8 @@ interface PlotEntry {
     image?: PlotImage;
     /** Interactive plot (htmlwidget) served over localhost. */
     html?: { url: string; title: string };
+    /** Stops serving the interactive plot's files, once the plot is removed. */
+    release?: () => void;
 }
 
 interface Viewport {
@@ -68,9 +70,9 @@ export class PlotsPanel implements vscode.Disposable {
         void this.refresh();
     }
 
-    /** An interactive plot: a live page rather than an image. */
-    onHtml(url: string, title: string): void {
-        this.plots.push({ commId: `html-${++this.htmlSeq}`, html: { url, title } });
+    /** An interactive plot: a live page rather than an image. `release` runs when the plot is removed. */
+    onHtml(url: string, title: string, release: () => void): void {
+        this.plots.push({ commId: `html-${++this.htmlSeq}`, html: { url, title }, release });
         if (this.frames.add(url) && this.panel) {
             // The page reloads under the new policy and reports ready again.
             this.panel.webview.html = this.html();
@@ -97,7 +99,7 @@ export class PlotsPanel implements vscode.Disposable {
     onClose(commId: string): void {
         const i = this.plots.findIndex((p) => p.commId === commId);
         if (i >= 0) {
-            this.plots.splice(i, 1);
+            this.plots.splice(i, 1)[0].release?.();
             if (i < this.index) {
                 this.index--;
             } else {
@@ -120,6 +122,7 @@ export class PlotsPanel implements vscode.Disposable {
             if (!entry.html) {
                 this.host.closePlot(entry.commId);
             }
+            entry.release?.();
         }
         this.index = -1;
         this.post();

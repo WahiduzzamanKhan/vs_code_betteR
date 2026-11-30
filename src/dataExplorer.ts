@@ -202,7 +202,7 @@ export class DataExplorerPanel {
             { viewColumn: vscode.ViewColumn.Active, preserveFocus: true },
             { enableScripts: true, localResourceRoots: [], retainContextWhenHidden: true },
         );
-        this.panel.webview.html = html();
+        this.panel.webview.html = html(process.env.BETTER_TEST_RENDER_REPORTS === '1');
         this.panel.webview.onDidReceiveMessage((msg) => void this.onMessage(msg));
         this.panel.onDidDispose(() => this.dispose());
     }
@@ -684,7 +684,8 @@ export class DataExplorers implements vscode.Disposable {
     }
 }
 
-function html(): string {
+/** `reportRenders`: post what the grid drew after each render (tests only; see `BETTER_TEST_RENDER_REPORTS`). */
+function html(reportRenders: boolean): string {
     const nonce = crypto.randomBytes(16).toString('base64');
     return `<!DOCTYPE html>
 <html><head><meta charset="UTF-8">
@@ -764,6 +765,7 @@ function html(): string {
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
   const HEAD_H = 40, BR = 100, BC = 20, MAX_SCROLL_HEIGHT = ${MAX_SCROLL_HEIGHT};
+  const REPORT_RENDERS = ${reportRenders};
   // Fetching: at most MAX_INFLIGHT blocks asked for at a time and, until the
   // scrolling has paused for SCROLL_SETTLE ms, no more until those are
   // answered. A failed block is asked for again RETRIES times before its
@@ -977,10 +979,10 @@ function html(): string {
     const v = hasRows ? value(r0, c0) : undefined;
     const report = {
       row: r0, col: c0, text: v === undefined ? '' : typeof v === 'number' ? SPECIAL[v] : v, label: hasRows ? rowLabel(r0) : '', cells: count,
-      filterForm: getComputedStyle($('popover')).display !== 'none',
+      filterForm: !$('popover').hidden,
     };
     const key = JSON.stringify(report);
-    if (key !== lastReport && (v !== undefined || !hasRows)) {
+    if (REPORT_RENDERS && key !== lastReport && (v !== undefined || !hasRows)) {
       lastReport = key;
       vscode.postMessage({ type: 'rendered', render: report });
     }

@@ -8,7 +8,7 @@ import * as vscode from 'vscode';
 import { LanguageClient, LanguageClientOptions, Range as LspRange, ServerOptions, State } from 'vscode-languageclient/node';
 import { executableName, existingFile, findInstalled, findOnPath } from './binary';
 import { failureReasonIn } from './arkLog';
-import { ConsoleNeeded, checkConsoleVersion } from './compat';
+import { ConsoleNeeded, SettingProblem, checkConsoleVersion } from './compat';
 import { ConsoleSettingValues, consoleArgs, kernelArgs as kernelSetArgs, userConsoleSettings } from './consoleSettings';
 import { IdeChannel, IdeMessage } from './ide';
 import { offerInstall } from './install';
@@ -60,26 +60,23 @@ export function endedCleanly(code: number | null, signal: NodeJS.Signals | null)
 }
 
 /**
- * Setting, then env var, then PATH, then the install scripts' directory (not
- * on VS Code's PATH right after installing), then a development build in a
+ * `betteR.consolePath`, then PATH, then the install scripts' directory (not on
+ * VS Code's PATH right after installing), then a development build in a
  * sibling checkout.
  */
-function resolveBinary(setting: string, envVar: string | undefined, name: string, devPath: string): string {
-    const configured = vscode.workspace.getConfiguration('betteR').get<string>(setting);
-    const candidates = [configured, envVar ? process.env[envVar] : undefined];
-    for (const c of candidates) {
-        if (c) {
-            const file = existingFile(c);
-            if (!file) {
-                throw new Error(`${name} not found at ${c}`);
-            }
-            return file;
+function resolveConsole(devPath: string): string {
+    const configured = vscode.workspace.getConfiguration('betteR').get<string>('consolePath');
+    if (configured) {
+        const file = existingFile(configured);
+        if (!file) {
+            throw new SettingProblem(`betteR.consolePath points to ${configured}, which doesn't exist.`, 'consolePath');
         }
+        return file;
     }
-    const found = findOnPath(name) ?? findInstalled(name) ?? existingFile(devPath);
+    const found = findOnPath('better') ?? findInstalled('better') ?? existingFile(devPath);
     if (!found) {
         throw new ConsoleNeeded(
-            `The betteR console (\`${name}\`) isn't installed, or isn't on PATH. Install it, or set betteR.${setting}.`,
+            "The betteR console (`better`) isn't installed, or isn't on PATH. Install it, or set betteR.consolePath.",
             'install',
         );
     }
@@ -324,16 +321,13 @@ export class Session implements vscode.Disposable {
     ): Promise<Session> {
         // `better` is the console and, in `--kernel` mode, the R kernel (ark is
         // built in). Dev layout: the betteR repo next to this one.
-        const consolePath = resolveBinary(
-            'consolePath',
-            undefined,
-            'better',
+        const consolePath = resolveConsole(
             path.join(path.resolve(context.extensionPath, '..'), 'betteR', 'target', 'debug', executableName('better')),
         );
         // Optional: a separate ark build instead of the built-in kernel.
         const arkOverride = vscode.workspace.getConfiguration('betteR').get<string>('arkPath');
         if (arkOverride && !existingFile(arkOverride)) {
-            throw new Error(`ark binary not found at ${arkOverride}`);
+            throw new SettingProblem(`betteR.arkPath points to ${arkOverride}, which doesn't exist.`, 'arkPath');
         }
         const [kernelCommand, kernelArgs] = arkOverride ? [arkOverride, []] : [consolePath, ['--kernel']];
         // Installed separately, so it may be from an older release.
@@ -597,9 +591,10 @@ export class Session implements vscode.Disposable {
      * output. Plot-like widgets join the plot history; the rest go to the Viewer.
      */
     private async showHtmlFile(params: { path: string; title: string; destination: string }): Promise<void> {
-        const url = await externalUrl(this.htmlServer.register(params.path));
+        const local = this.htmlServer.register(params.path);
+        const url = await externalUrl(local);
         if (params.destination === 'plot') {
-            this.plots.onHtml(url, params.title);
+            this.plots.onHtml(url, params.title, () => this.htmlServer.unregister(local));
         } else {
             this.viewer.show(url, params.title);
         }

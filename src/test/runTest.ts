@@ -171,6 +171,8 @@ async function main(): Promise<void> {
                 BETTER_HISTORY: history,
                 XDG_CONFIG_HOME: configHome,
                 APPDATA: configHome,
+                // The Data Explorer reports what it drew, for the tests to wait on.
+                BETTER_TEST_RENDER_REPORTS: '1',
             },
         });
         // The console wrote its template there, so it read that file, not the user's.

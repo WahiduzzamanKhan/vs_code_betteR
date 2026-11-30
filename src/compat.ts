@@ -30,6 +30,16 @@ export class ConsoleNeeded extends Error {
     }
 }
 
+/** A `betteR.*` setting that names a file which doesn't exist. The message offers *Open Settings*. */
+export class SettingProblem extends Error {
+    constructor(
+        message: string,
+        readonly setting: string,
+    ) {
+        super(message);
+    }
+}
+
 type Version = [number, number, number];
 
 /**
