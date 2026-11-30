@@ -88,11 +88,11 @@ suite('betteR: one live R session shared by console and editor', () => {
         // What the console sends while the cursor is inside `mean(1:10, )`.
         const replies: { id: number; help: { signatures: { label: string }[]; activeParameter?: number } }[] = [];
         const send = session.ide.send.bind(session.ide);
-        session.ide.send = (msg) => {
+        session.ide.send = (msg, deadline) => {
             if (msg.type === 'signature_reply') {
                 replies.push(msg as never);
             }
-            send(msg);
+            return send(msg, deadline);
         };
         try {
             (session as unknown as { onIdeMessage(msg: object): void }).onIdeMessage({
@@ -113,11 +113,11 @@ suite('betteR: one live R session shared by console and editor', () => {
     test('the console gets help for a completion from the editor language client', async () => {
         const replies: { id: number; item: { documentation?: { value?: string } } }[] = [];
         const send = session.ide.send.bind(session.ide);
-        session.ide.send = (msg) => {
+        session.ide.send = (msg, deadline) => {
             if (msg.type === 'resolve_reply') {
                 replies.push(msg as never);
             }
-            send(msg);
+            return send(msg, deadline);
         };
         try {
             // The completion item ark gives for `mean`, as the console sends it back.
@@ -137,11 +137,11 @@ suite('betteR: one live R session shared by console and editor', () => {
     test('a failed language-client request is reported as an error, not an empty answer', async () => {
         const replies: { type: string; id: number; error?: string }[] = [];
         const send = session.ide.send.bind(session.ide);
-        session.ide.send = (msg) => {
+        session.ide.send = (msg, deadline) => {
             if (/_reply$/.test(String(msg.type))) {
                 replies.push(msg as never);
             }
-            send(msg);
+            return send(msg, deadline);
         };
         const client = (session as unknown as { client: { sendRequest(...args: unknown[]): Promise<unknown> } }).client;
         const sendRequest = client.sendRequest;
