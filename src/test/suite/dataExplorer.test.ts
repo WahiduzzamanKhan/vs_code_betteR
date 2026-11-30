@@ -1,29 +1,10 @@
 import * as assert from 'assert';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import type { BetteRApi } from '../../extension';
 import { MAX_COPY_CELLS, canvasRowsHeight, rowHeight, rowsTop, scrollTopFor, type DataExplorerPanel } from '../../dataExplorer';
 import type { EnvironmentExplorer, EnvNode } from '../../environment';
 import type { Session } from '../../session';
-
-const workspace = () => vscode.workspace.workspaceFolders![0].uri.fsPath;
-
-async function waitFor<T>(what: string, probe: () => T | Promise<T>, ok: (v: T) => boolean, ms = 30_000): Promise<T> {
-    const deadline = Date.now() + ms;
-    let last: T | undefined;
-    while (Date.now() < deadline) {
-        try {
-            last = await probe();
-            if (ok(last)) {
-                return last;
-            }
-        } catch {
-            // Not ready yet.
-        }
-        await new Promise((r) => setTimeout(r, 200));
-    }
-    assert.fail(`timed out waiting for ${what}; last value: ${JSON.stringify(last)?.slice(0, 500)}`);
-}
+import { extensionApi, waitFor, workspace } from './helpers';
 
 /** NA as ark encodes it in data explorer values. */
 const NA = 1;
@@ -54,7 +35,7 @@ suite('betteR data explorer: data frames in an editor tab', () => {
     suiteSetup(async () => {
         const doc = await vscode.workspace.openTextDocument(path.join(workspace(), 'analysis.R'));
         await vscode.window.showTextDocument(doc);
-        const api = await vscode.extensions.getExtension<BetteRApi>('better.better-vscode')!.activate();
+        const api = await extensionApi();
         session = await api.ready();
         explorer = api.environment;
         session.execute(
@@ -339,6 +320,21 @@ suite('betteR data explorer: data frames in an editor tab', () => {
         session.execute('rm(de_df)');
         await waitFor('de_df explorer closed', () => panel.closed, (c) => !!c);
         await assert.rejects(panel.values(0, 0, 0, 0), /no longer available/);
+    });
+
+    test('a data explorer opened without a target and closed with comm_close (a later protocol) works too', async () => {
+        const onMessage = (msg: object) => (session as unknown as { onIdeMessage(msg: object): void }).onIdeMessage(msg);
+        onMessage({ type: 'comm_open', comm_id: 'other-comm', target: 'positron.plot', data: { title: 'not a table' } });
+        assert.strictEqual(session.dataExplorers.byTitle('not a table'), undefined);
+        onMessage({ type: 'comm_open', comm_id: 'later-protocol', data: { title: 'later protocol' } });
+        const later = session.dataExplorers.byTitle('later protocol');
+        assert.ok(later, 'a comm_open without target opens a data explorer');
+        try {
+            onMessage({ type: 'comm_close', comm_id: 'later-protocol' });
+            assert.ok(later.closed, 'comm_close from the console marks the tab as closed');
+        } finally {
+            later.dispose();
+        }
     });
 });
 

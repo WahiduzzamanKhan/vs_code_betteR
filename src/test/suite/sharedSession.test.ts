@@ -4,11 +4,9 @@ import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import type { BetteRApi } from '../../extension';
 import type { Session } from '../../session';
 import { PROTOCOL } from '../../compat';
-
-const workspace = () => vscode.workspace.workspaceFolders![0].uri.fsPath;
+import { activateSession, waitFor as poll, workspace } from './helpers';
 
 function installedPackages(): string {
     return cp.execFileSync('Rscript', ['-e', 'cat(sort(rownames(installed.packages())), sep = "\\n")'], {
@@ -44,18 +42,8 @@ async function completionLabels(uri: vscode.Uri, pos: vscode.Position): Promise<
     return list.items.map((i) => (typeof i.label === 'string' ? i.label : i.label.label));
 }
 
-async function waitFor<T>(what: string, probe: () => Promise<T>, ok: (v: T) => boolean, ms = 90_000): Promise<T> {
-    const deadline = Date.now() + ms;
-    let last: T | undefined;
-    while (Date.now() < deadline) {
-        last = await probe();
-        if (ok(last)) {
-            return last;
-        }
-        await new Promise((r) => setTimeout(r, 500));
-    }
-    assert.fail(`timed out waiting for ${what}; last value: ${JSON.stringify(last)}`);
-}
+/** The first start of R can be slow, so this waits longer than the shared default. */
+const waitFor: typeof poll = (what, probe, ok, ms = 90_000) => poll(what, probe, ok, ms);
 
 suite('betteR: one live R session shared by console and editor', () => {
     let packagesBefore: string;
@@ -67,13 +55,7 @@ suite('betteR: one live R session shared by console and editor', () => {
 
         doc = await vscode.workspace.openTextDocument(path.join(workspace(), 'analysis.R'));
         await vscode.window.showTextDocument(doc);
-        const ext = vscode.extensions.getExtension<BetteRApi>('better.better-vscode')!;
-        session = await (await ext.activate()).ready();
-    });
-
-    test('console opens in a terminal attached to the session', () => {
-        assert.ok(session.terminal, 'console terminal should open on start');
-        assert.ok(session.isRunning);
+        session = await activateSession();
     });
 
     test('object created in the console completes in the editor (y <- mtcars; y$)', async () => {
@@ -148,6 +130,34 @@ suite('betteR: one live R session shared by console and editor', () => {
             assert.strictEqual(reply.id, 4343);
             assert.match(reply.item.documentation?.value ?? '', /Arithmetic Mean/);
         } finally {
+            session.ide.send = send;
+        }
+    });
+
+    test('a failed language-client request is reported as an error, not an empty answer', async () => {
+        const replies: { type: string; id: number; error?: string }[] = [];
+        const send = session.ide.send.bind(session.ide);
+        session.ide.send = (msg) => {
+            if (/_reply$/.test(String(msg.type))) {
+                replies.push(msg as never);
+            }
+            send(msg);
+        };
+        const client = (session as unknown as { client: { sendRequest(...args: unknown[]): Promise<unknown> } }).client;
+        const sendRequest = client.sendRequest;
+        client.sendRequest = () => Promise.reject(new Error('request timed out'));
+        try {
+            const onMessage = (msg: object) => (session as unknown as { onIdeMessage(msg: object): void }).onIdeMessage(msg);
+            onMessage({ type: 'complete', id: 5001, text: 'mea', offset: 3 });
+            onMessage({ type: 'resolve', id: 5002, item: { label: 'mean' } });
+            onMessage({ type: 'signature', id: 5003, text: 'mean(', offset: 5 });
+            await waitFor('three replies', async () => replies, (r) => r.length >= 3, 15_000);
+            assert.deepStrictEqual(replies.map((r) => r.id).sort(), [5001, 5002, 5003]);
+            for (const reply of replies) {
+                assert.match(reply.error ?? '', /request timed out/, reply.type);
+            }
+        } finally {
+            client.sendRequest = sendRequest;
             session.ide.send = send;
         }
     });

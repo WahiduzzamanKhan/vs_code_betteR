@@ -149,6 +149,7 @@ All commands are in the Command Palette under **betteR**:
 | Show Plots | |
 | Clear All Plots | |
 | Show Viewer | |
+| Select R Version | Click the **R** status bar item |
 | Restart R Session | |
 | Refresh R Environment | |
 | Clear R Environment | |
@@ -160,6 +161,19 @@ All commands are in the Command Palette under **betteR**:
 | `betteR.consolePath` | *(empty)* | Path to the `better` binary (`better.exe` on Windows). If empty, `better` on your `PATH` is used. |
 | `betteR.openConsoleOnStart` | `true` | Open the R terminal when the session starts. |
 | `betteR.arkPath` | *(empty)* | Advanced: use a separate ark build instead of the one inside `better`. |
+| `betteR.rVersion` | *(empty)* | The R the session runs: a [rig](https://github.com/r-lib/rig) name or alias (`release`, `4.4`, `4.3-arm64`), or the path to an R installation. Empty: rig's default, else `$R_HOME`, else `R` on `PATH`. Can be set per workspace. Overrides `betteR.console.startup.r_home`. |
+
+#### Choosing the R version
+
+Run **betteR: Select R Version**, or click the R version in the status bar (for example `R 4.4.1`). With [rig](https://github.com/r-lib/rig) installed (`rig` on `PATH`), the list shows every version from `rig list`, marking rig's default and the one in use. Picking one saves it in `betteR.rVersion` (in the workspace settings when a folder is open, otherwise your user settings) and restarts R with it, which ends the session and its variables.
+
+The session gets that R's `R_HOME`, and its `bin` folder first on `PATH`, so R, the console and the language server all use it. Nothing else changes: betteR never runs `rig default`, so the R your other tools use stays as it is.
+
+Without rig the command still lets you browse to an R installation folder (for example `C:\Program Files\R\R-4.4.1`, or `/opt/R/4.4.1/lib/R`), and offers a link to rig's install instructions. betteR never installs rig or R. A `betteR.rVersion` that names a rig version while rig is missing, or that matches no installed R, stops the session from starting with a message saying why, rather than silently running another R. An R older than 4.2 is refused by ark with its usual *Unsupported R version* message.
+
+#### Workspaces
+
+R, the language server and the R terminal all start in the first workspace folder that is on a file system (a `file:` folder); with several folders open the others are not used for that. With no such folder, they start in your home directory. Virtual workspaces (such as `vscode-vfs:`) aren't supported, and neither is Restricted Mode. `betteR.consolePath`, `betteR.arkPath` and `betteR.console.startup.r_home` can't be set by a workspace's `.vscode/settings.json`, only in your user (or remote/machine) settings.
 
 #### Console settings
 
@@ -167,7 +181,7 @@ The `betteR.console.*` settings change how the R console behaves. They are the c
 
 - A setting you set in VS Code (user or workspace settings) is passed to the console as `--set key=value` and wins over `config.toml`.
 - A setting you leave unset in VS Code isn't passed, so `config.toml` (or the console's default) decides.
-- The console reads its settings when it starts. Changing one while the console is open reopens the console terminal at once; the R session keeps running, so your variables stay. Only `betteR.console.startup.r_home`, `betteR.consolePath` and `betteR.arkPath` need a new R session: changing one shows *Restart R to apply this setting* with a **Restart R** button, and the restart ends the session and its variables. `betteR.console.editing.newline` needs neither.
+- The console reads its settings when it starts. Changing one while the console is open reopens the console terminal at once; the R session keeps running, so your variables stay. Only `betteR.rVersion`, `betteR.console.startup.r_home`, `betteR.consolePath` and `betteR.arkPath` need a new R session: changing one shows *Restart R to apply this setting* with a **Restart R** button, and the restart ends the session and its variables. `betteR.console.editing.newline` needs neither.
 
 | Setting | Values | Default | Description |
 |---|---|---|---|

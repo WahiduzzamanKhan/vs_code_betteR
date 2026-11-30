@@ -138,6 +138,73 @@ jobs:
             Where-Object { Test-Path $_ } |
             ForEach-Object { "::group::$_"; Get-Content $_; "::endgroup::" }
 
+  # The oldest console the extension claims to support (MIN_CONSOLE_VERSION in
+  # src/compat.ts), downloaded from its release instead of built: start,
+  # execute and shut down a session, with betteR.console.* settings set.
+  oldest-console:
+    name: oldest supported console
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: release
+          use-public-rspm: true
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download the oldest supported console
+        id: console
+        run: |
+          version=$(sed -n "s/^export const MIN_CONSOLE_VERSION = '\(.*\)';/\1/p" src/compat.ts)
+          test -n "$version"
+          echo "Console $version"
+          mkdir -p "$RUNNER_TEMP/oldest-console"
+          gh release download "v$version" --repo WahiduzzamanKhan/betteR \
+            --pattern better-x86_64-unknown-linux-gnu.tar.xz --dir "$RUNNER_TEMP/oldest-console"
+          tar -xJf "$RUNNER_TEMP/oldest-console"/better-x86_64-unknown-linux-gnu.tar.xz \
+            -C "$RUNNER_TEMP/oldest-console" --strip-components=1
+          "$RUNNER_TEMP/oldest-console/better" --version
+          echo "path=$RUNNER_TEMP/oldest-console/better" >> "$GITHUB_OUTPUT"
+          # Consoles before --set (betteR#8) refuse any betteR.console.* setting, so
+          # the settings suite is left out until MIN_CONSOLE_VERSION has one that has it.
+          tests='shutting R down|the console opens on start|Run Selection sends'
+          if "$RUNNER_TEMP/oldest-console/better" --help | grep -q -- '--set'; then
+            tests="$tests|console settings from VS Code"
+          fi
+          echo "tests=$tests" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Point the test VS Code at it
+        shell: bash
+        run: |
+          mkdir -p .vscode-test/user-data/User
+          node -e 'require("fs").writeFileSync(".vscode-test/user-data/User/settings.json", JSON.stringify({ "betteR.consolePath": process.argv[1] }))' \
+            "${{ steps.console.outputs.path }}"
+          cat .vscode-test/user-data/User/settings.json
+
+      - name: Integration tests (session subset)
+        env:
+          MOCHA_GREP: ${{ steps.console.outputs.tests }}
+        run: xvfb-run -a npm test
+
+      - name: Upload VS Code logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vscode-logs-oldest-console
+          path: .vscode-test/user-data/logs/
+          include-hidden-files: true
+          if-no-files-found: ignore
+
   # Packages the VSIX on every push and pull request, not only on a release tag,
   # and checks what is in it. One VSIX serves every OS.
   vsix:

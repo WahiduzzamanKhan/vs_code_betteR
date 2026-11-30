@@ -12,7 +12,7 @@ export function run(): Promise<void> {
     });
     // Sorted, since readdir order differs between file systems, with the
     // suites that restart R last, which would disturb later suites.
-    const last = ['environment.test.js', 'consoleSettings.test.js', 'shutdown.test.js'];
+    const last = ['environment.test.js', 'consoleSettings.test.js', 'kernelStderr.test.js', 'shutdown.test.js'];
     const files = fs
         .readdirSync(__dirname)
         .filter((file) => file.endsWith('.test.js'))

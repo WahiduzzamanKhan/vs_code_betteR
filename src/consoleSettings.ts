@@ -102,7 +102,7 @@ export type SettingChange = 'none' | 'console' | 'session';
  * `editing.newline` needs nothing: the keybindings read it at once.
  */
 export function settingChange(affects: (section: string) => boolean, arkOverride: boolean): SettingChange {
-    if (affects('betteR.consolePath') || affects('betteR.arkPath')) {
+    if (affects('betteR.consolePath') || affects('betteR.arkPath') || affects('betteR.rVersion')) {
         return 'session';
     }
     // With a separate ark, the console's r_home isn't used by the kernel.

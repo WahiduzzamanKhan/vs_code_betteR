@@ -5,33 +5,14 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { ArkDapBridge } from '../../dap';
-import type { BetteRApi } from '../../extension';
 import type { Session } from '../../session';
-
-const workspace = () => vscode.workspace.workspaceFolders![0].uri.fsPath;
+import { activateSession, stub, waitFor, workspace } from './helpers';
 
 /**
  * A debugger path in VS Code's own form, to compare with `uri.fsPath`: on
  * Windows that lowercases the drive letter and uses `\\`, whatever ark sends.
  */
 const fsPath = (p: string | undefined) => (p ? vscode.Uri.file(p).fsPath : p);
-
-async function waitFor<T>(what: string, probe: () => T | Promise<T>, ok: (v: T) => boolean, ms = 60_000): Promise<T> {
-    const deadline = Date.now() + ms;
-    let last: T | undefined;
-    while (Date.now() < deadline) {
-        try {
-            last = await probe();
-            if (ok(last)) {
-                return last;
-            }
-        } catch {
-            // Not ready yet.
-        }
-        await new Promise((r) => setTimeout(r, 300));
-    }
-    assert.fail(`timed out waiting for ${what}; last value: ${JSON.stringify(last)}`);
-}
 
 type Frame = { id: number; name: string; line: number; source?: { path?: string } };
 
@@ -68,8 +49,7 @@ suite('betteR debugger: browser() and breakpoints in VS Code', () => {
     suiteSetup(async () => {
         doc = await vscode.workspace.openTextDocument(path.join(workspace(), 'debug.R'));
         editor = await vscode.window.showTextDocument(doc);
-        const ext = vscode.extensions.getExtension<BetteRApi>('better.better-vscode')!;
-        session = await (await ext.activate()).ready();
+        session = await activateSession();
         await waitFor('console to report its debugger port', () => session.dapPort, (p) => p !== undefined);
     });
 
@@ -107,12 +87,28 @@ suite('betteR debugger: browser() and breakpoints in VS Code', () => {
     });
 
     test('a gutter breakpoint stops a function sent with Cmd+Enter', async () => {
-        vscode.debug.addBreakpoints([
-            new vscode.SourceBreakpoint(new vscode.Location(doc.uri, new vscode.Position(7, 0))),
-        ]);
-        // Breakpoints alone attach the debugger, so ark knows about them.
-        const debug = await waitFor('debug session for breakpoints', () => arkSession(), (s) => s !== undefined);
-        await new Promise((r) => setTimeout(r, 1000));
+        // ark's answers to setBreakpoints: once one arrives, ark knows the breakpoint.
+        let synced = 0;
+        const tracker = vscode.debug.registerDebugAdapterTrackerFactory('ark', {
+            createDebugAdapterTracker: () => ({
+                onDidSendMessage: (m: { type?: string; command?: string; success?: boolean }) => {
+                    if (m.type === 'response' && m.command === 'setBreakpoints' && m.success) {
+                        synced++;
+                    }
+                },
+            }),
+        });
+        let debug: vscode.DebugSession | undefined;
+        try {
+            vscode.debug.addBreakpoints([
+                new vscode.SourceBreakpoint(new vscode.Location(doc.uri, new vscode.Position(7, 0))),
+            ]);
+            // Breakpoints alone attach the debugger, so ark knows about them.
+            debug = await waitFor('debug session for breakpoints', () => arkSession(), (s) => s !== undefined);
+            await waitFor('ark to take the breakpoint', () => synced, (n) => n > 0);
+        } finally {
+            tracker.dispose();
+        }
 
         editor.selection = new vscode.Selection(6, 0, 6, 0);
         await vscode.commands.executeCommand('betteR.runSelection');
@@ -140,15 +136,20 @@ suite('betteR debugger: browser() and breakpoints in VS Code', () => {
         const terminal = session.terminal!;
         const show = terminal.show.bind(terminal);
         let refocused = 0;
-        terminal.show = (preserveFocus?: boolean) => {
-            refocused += preserveFocus ? 0 : 1;
-            show(preserveFocus);
-        };
         const stackItem = vscode.debug.activeStackItem;
-        terminal.sendText('n\r', false);
-        await waitFor('frame refocused after console step', () => vscode.debug.activeStackItem, (i) => !!i && i !== stackItem);
-        await waitFor('focus handed back to the console', () => refocused, (n) => n > 0, 5_000);
-        terminal.show = show;
+        await stub(
+            terminal,
+            'show',
+            (preserveFocus?: boolean) => {
+                refocused += preserveFocus ? 0 : 1;
+                show(preserveFocus);
+            },
+            async () => {
+                terminal.sendText('n\r', false);
+                await waitFor('frame refocused after console step', () => vscode.debug.activeStackItem, (i) => !!i && i !== stackItem);
+                await waitFor('focus handed back to the console', () => refocused, (n) => n > 0, 5_000);
+            },
+        );
 
         await vscode.commands.executeCommand('workbench.action.debug.continue');
     });

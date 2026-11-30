@@ -5,31 +5,58 @@ import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { LanguageClient, LanguageClientOptions, ServerOptions } from 'vscode-languageclient/node';
+import { LanguageClient, LanguageClientOptions, ServerOptions, State } from 'vscode-languageclient/node';
 import { executableName, existingFile, findInstalled, findOnPath } from './binary';
 import { failureReasonIn } from './arkLog';
 import { ConsoleNeeded, checkConsoleVersion } from './compat';
-import { consoleArgs, kernelArgs as kernelSetArgs, userConsoleSettings } from './consoleSettings';
+import { ConsoleSettingValues, consoleArgs, kernelArgs as kernelSetArgs, userConsoleSettings } from './consoleSettings';
 import { IdeChannel, IdeMessage } from './ide';
 import { offerInstall } from './install';
 import { DataExplorers } from './dataExplorer';
 import { HelpPanel } from './help';
 import { externalUrl, HtmlServer, isLocalUrl } from './htmlServer';
 import { PlotImage, PlotsPanel } from './plots';
+import { RSelection, detectRVersion, rEnvironment, resolveRVersion } from './rig';
 import { ViewerPanel } from './viewer';
 
 const CONSOLE_NAME = 'R';
 
-function freePort(): Promise<number> {
-    return new Promise((resolve, reject) => {
-        const server = net.createServer();
-        server.unref();
-        server.on('error', reject);
-        server.listen(0, '127.0.0.1', () => {
-            const { port } = server.address() as net.AddressInfo;
-            server.close(() => resolve(port));
-        });
-    });
+/** Just the R-related variables of an environment (`R_HOME` and PATH, whatever its case: `Path` on Windows). */
+function rVariables(env: NodeJS.ProcessEnv | undefined): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(env ?? {})) {
+        if (v !== undefined && (k === 'R_HOME' || k.toLowerCase() === 'path')) {
+            out[k] = v;
+        }
+    }
+    return out;
+}
+
+/**
+ * `count` distinct free ports. All the listeners are open at once and closed
+ * together, so no two of them can be the same port (as jupyter_client does).
+ */
+export async function freePorts(count: number): Promise<number[]> {
+    const servers: net.Server[] = [];
+    try {
+        for (let i = 0; i < count; i++) {
+            const server = net.createServer();
+            server.unref();
+            servers.push(server);
+            await new Promise<void>((resolve, reject) => {
+                server.once('error', reject);
+                server.listen(0, '127.0.0.1', resolve);
+            });
+        }
+        return servers.map((s) => (s.address() as net.AddressInfo).port);
+    } finally {
+        await Promise.all(servers.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
+    }
+}
+
+/** Whether a kernel exit is a normal one (`q()`, end of input): code 0, not a signal. */
+export function endedCleanly(code: number | null, signal: NodeJS.Signals | null): boolean {
+    return code === 0 && signal === null;
 }
 
 /**
@@ -57,6 +84,16 @@ function resolveBinary(setting: string, envVar: string | undefined, name: string
         );
     }
     return found;
+}
+
+/**
+ * The directory R, its language server and the console all start in: the first
+ * workspace folder on the local (or remote-host) file system, else `home`. A
+ * virtual folder (`vscode-vfs:`, ...) has no path to run a process in. With
+ * several folders open, the first `file:` one wins.
+ */
+export function sessionCwd(folders: readonly { uri: { scheme: string; fsPath: string } }[] | undefined, home = os.homedir()): string {
+    return folders?.find((f) => f.uri.scheme === 'file')?.uri.fsPath ?? home;
 }
 
 /** The console terminals of every session, including restarted ones. */
@@ -139,6 +176,9 @@ const SVG_DEVICE_PROBE = `local({
     }
 })`;
 
+/** How much of the kernel's stderr is kept to explain an early exit. */
+const STDERR_TAIL_CHARS = 4000;
+
 /**
  * One ark kernel shared by every view: the extension owns the process and its
  * connection file; the editor's language client and the terminal console both
@@ -178,7 +218,12 @@ export class Session implements vscode.Disposable {
     readonly onPromptState = this.promptStates.event;
     private consoleDocVersion = 0;
     private disposed = false;
+    /** The end of what the kernel wrote to stderr. */
+    stderrTail: () => string = () => '';
     private readonly disposables: vscode.Disposable[] = [];
+
+    /** The R version running, e.g. `4.4.1`, once known; resolves `undefined` if it can't be told. */
+    readonly rVersion: Promise<string | undefined>;
 
     private constructor(
         readonly kernel: cp.ChildProcess,
@@ -186,12 +231,19 @@ export class Session implements vscode.Disposable {
         readonly logFile: string,
         private readonly dir: string,
         readonly consolePath: string,
-        readonly cwd: string | undefined,
+        readonly cwd: string,
         readonly client: LanguageClient,
         readonly ide: IdeChannel,
         readonly htmlServer: HtmlServer,
         private readonly output: vscode.LogOutputChannel,
+        /** The R chosen with `betteR.rVersion`; `undefined` when R comes from `R_HOME` or PATH. */
+        readonly selection?: RSelection,
+        /** The `betteR.console.*` values this session started with (its R home included). */
+        startSettings: ConsoleSettingValues = {},
+        /** The environment of the kernel, which the console gets too. */
+        private readonly rEnv?: NodeJS.ProcessEnv,
     ) {
+        this.rVersion = selection?.version ? Promise.resolve(selection.version) : detectRVersion(selection?.rHome ?? (typeof startSettings['startup.r_home'] === 'string' ? startSettings['startup.r_home'] : undefined));
         // Backstop for an extension host that exits without deactivating us:
         // never leave an orphaned R process behind.
         process.on('exit', this.killOnHostExit);
@@ -214,10 +266,17 @@ export class Session implements vscode.Disposable {
             this.variablesEvents,
             this.promptStates,
             ide.onMessage((msg) => this.onIdeMessage(msg)),
+            // A (re)started server has never seen the console document: open it again.
+            client.onDidChangeState((e) => {
+                if (e.newState === State.Running) {
+                    this.consoleDocVersion = 0;
+                }
+            }),
             ide.onIncompatible((problem) => {
                 output.appendLine(problem.message);
                 if (problem.update === 'console') {
-                    void offerInstall(problem.message, 'update');
+                    // The running console (`better.exe`) can't be replaced on Windows: stop R first.
+                    void offerInstall(problem.message, 'update', undefined, () => this.dispose());
                 } else {
                     void vscode.window.showErrorMessage(`betteR: ${problem.message}`);
                 }
@@ -250,7 +309,7 @@ export class Session implements vscode.Disposable {
     static async start(
         context: vscode.ExtensionContext,
         output: vscode.LogOutputChannel,
-        onUnexpectedExit: (session: Session) => void,
+        onUnexpectedExit: (session: Session, code: number | null, signal: NodeJS.Signals | null) => void,
     ): Promise<Session> {
         // `better` is the console and, in `--kernel` mode, the R kernel (ark is
         // built in). Dev layout: the betteR repo next to this one.
@@ -262,8 +321,8 @@ export class Session implements vscode.Disposable {
         );
         // Optional: a separate ark build instead of the built-in kernel.
         const arkOverride = vscode.workspace.getConfiguration('betteR').get<string>('arkPath');
-        if (arkOverride && !fs.existsSync(arkOverride)) {
-            throw new Error(`ark not found at ${arkOverride}`);
+        if (arkOverride && !existingFile(arkOverride)) {
+            throw new Error(`ark binary not found at ${arkOverride}`);
         }
         const [kernelCommand, kernelArgs] = arkOverride ? [arkOverride, []] : [consolePath, ['--kernel']];
         // Installed separately, so it may be from an older release.
@@ -277,12 +336,13 @@ export class Session implements vscode.Disposable {
         try {
             const connectionFile = path.join(dir, 'kernel.json');
             const logFile = path.join(dir, 'ark.log');
+            const [shell_port, iopub_port, stdin_port, control_port, hb_port] = await freePorts(5);
             const info = {
-                shell_port: await freePort(),
-                iopub_port: await freePort(),
-                stdin_port: await freePort(),
-                control_port: await freePort(),
-                hb_port: await freePort(),
+                shell_port,
+                iopub_port,
+                stdin_port,
+                control_port,
+                hb_port,
                 ip: '127.0.0.1',
                 key: crypto.randomBytes(16).toString('hex'),
                 transport: 'tcp',
@@ -294,9 +354,20 @@ export class Session implements vscode.Disposable {
             ide = await IdeChannel.listen();
             htmlServer = await HtmlServer.start();
 
-            const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+            const cwd = sessionCwd(vscode.workspace.workspaceFolders);
+            // The R chosen with `betteR.rVersion` (a rig name or a path), if any. It
+            // takes over `startup.r_home`: the one setting that says which R to run.
+            const selection = await resolveRVersion(vscode.workspace.getConfiguration('betteR').get<string>('rVersion') ?? '');
+            const settings = userConsoleSettings();
+            if (selection) {
+                settings['startup.r_home'] = selection.rHome;
+            }
+            const env = selection ? rEnvironment(selection.rHome) : undefined;
             // The kernel's half of the `betteR.console.*` settings (startup.r_home).
-            const kernelSettings = kernelSetArgs(userConsoleSettings(), Boolean(arkOverride));
+            const kernelSettings = kernelSetArgs(settings, Boolean(arkOverride));
+            if (selection) {
+                output.appendLine(`R: ${selection.name ?? selection.rHome}${selection.version ? ` (${selection.version})` : ''}, R_HOME=${selection.rHome}`);
+            }
             output.appendLine(`Starting R kernel: ${[kernelCommand, ...kernelArgs, ...kernelSettings].join(' ')}`);
             output.appendLine(`Connection file: ${connectionFile}`);
             const kernel = cp.spawn(
@@ -313,13 +384,24 @@ export class Session implements vscode.Disposable {
                     logFile,
                     ...kernelSettings,
                 ],
-                { cwd: cwd ?? os.homedir(), stdio: 'ignore' },
+                { cwd, stdio: ['ignore', 'ignore', 'pipe'], ...(env && { env }) },
             );
+
+            let stderrTail = '';
+            // What the kernel prints to stderr (a loader error, a startup panic)
+            // never reaches its log when ark's logger hasn't started.
+            kernel.stderr?.setEncoding('utf8');
+            kernel.stderr?.on('data', (chunk: string) => {
+                for (const line of chunk.split(/\r?\n/).filter((l) => l.trim())) {
+                    output.appendLine(`ark stderr: ${line}`);
+                }
+                stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
+            });
 
             const serverOptions: ServerOptions = {
                 command: consolePath,
                 args: ['--lsp-stdio', '--connection-file', connectionFile],
-                options: { cwd },
+                options: { cwd, ...(env && { env }) },
             };
             const clientOptions: LanguageClientOptions = {
                 documentSelector: [
@@ -334,13 +416,14 @@ export class Session implements vscode.Disposable {
                 },
             };
             const client = new LanguageClient('betteR', 'betteR (ark)', serverOptions, clientOptions);
-            session = new Session(kernel, connectionFile, logFile, dir, consolePath, cwd, client, ide, htmlServer, output);
+            session = new Session(kernel, connectionFile, logFile, dir, consolePath, cwd, client, ide, htmlServer, output, selection, settings, env);
+            session.stderrTail = () => stderrTail;
             const started = session;
 
             kernel.on('exit', (code, signal) => {
                 output.appendLine(`ark exited (code ${code}, signal ${signal})`);
                 if (!started.disposed) {
-                    onUnexpectedExit(started);
+                    onUnexpectedExit(started, code, signal);
                 }
             });
             // A kernel that can't be run (missing, not executable, a
@@ -368,7 +451,13 @@ export class Session implements vscode.Disposable {
 
     /** Why the kernel stopped, from its log, if it says. */
     exitReason(): string | undefined {
-        return failureReasonIn(this.logFile);
+        if (this.kernel.exitCode === 0 && this.kernel.signalCode === null) {
+            // A normal quit: whatever ERROR the log holds isn't why R ended.
+            return undefined;
+        }
+        // Without a log entry (ark died before its logger started), the last
+        // thing it said on stderr is the best hint.
+        return failureReasonIn(this.logFile) ?? this.stderrTail().split(/\r?\n/).filter((l) => l.trim()).pop()?.trim();
     }
 
     get isRunning(): boolean {
@@ -423,12 +512,20 @@ export class Session implements vscode.Disposable {
                 }
                 break;
             }
-            case 'help_topic_reply':
-                this.pendingHelp.get(msg.id as number)?.(msg.found as boolean);
+            case 'help_topic_reply': {
+                // Consoles before the `error` field just answer `found: false`.
+                const error = msg.error as { message?: string } | null | undefined;
+                if (error) {
+                    this.output.appendLine(`Help lookup failed: ${error.message ?? 'unknown error'}`);
+                }
+                this.pendingHelp.get(msg.id as number)?.(msg.found === true);
                 this.pendingHelp.delete(msg.id as number);
                 break;
+            }
+            // Only data explorers are forwarded; protocol-1 consoles still name
+            // the target, a later console may leave it out.
             case 'comm_open':
-                if (msg.target === 'positron.dataExplorer') {
+                if (msg.target === undefined || msg.target === 'positron.dataExplorer') {
                     const data = msg.data as { title?: string } | null;
                     this.dataExplorers.open(msg.comm_id as string, data?.title || 'Data');
                 }
@@ -436,7 +533,10 @@ export class Session implements vscode.Disposable {
             case 'comm_event':
                 this.dataExplorers.onEvent(msg.comm_id as string, msg.method as string);
                 break;
+            // Protocol-1 consoles send `comm_closed`; `comm_close` (the verb the
+            // extension uses, and plots use both ways) is accepted for a later one.
             case 'comm_closed':
+            case 'comm_close':
                 this.dataExplorers.onClosed(msg.comm_id as string);
                 break;
             case 'variables_event':
@@ -456,9 +556,13 @@ export class Session implements vscode.Disposable {
                 }
                 break;
             }
-            case 'open_with_system':
-                void vscode.env.openExternal(vscode.Uri.file((msg.params as { path: string }).path));
+            case 'open_with_system': {
+                // In a remote window the path is on the remote host: `openExternal`
+                // would hand it to the local OS, where it doesn't exist.
+                const uri = vscode.Uri.file((msg.params as { path: string }).path);
+                void (vscode.env.remoteName ? vscode.commands.executeCommand('vscode.open', uri) : vscode.env.openExternal(uri));
                 break;
+            }
             case 'plot_render_reply': {
                 const pending = this.pendingRenders.get(msg.id as number);
                 this.pendingRenders.delete(msg.id as number);
@@ -606,7 +710,7 @@ export class Session implements vscode.Disposable {
             this.startingDebug = true;
             void vscode.debug
                 .startDebugging(
-                    vscode.workspace.workspaceFolders?.[0],
+                    vscode.workspace.workspaceFolders?.find((f) => f.uri.fsPath === this.cwd),
                     // The R terminal is the debug console; keep VS Code's from replacing it.
                     { type: 'ark', request: 'attach', name: 'R', internalConsoleOptions: 'neverOpen' },
                     { suppressSaveBeforeStart: true },
@@ -648,9 +752,15 @@ export class Session implements vscode.Disposable {
     private async syncConsoleDoc(text: string, offset: number): Promise<{ line: number; character: number }> {
         this.consoleDocVersion += 1;
         if (this.consoleDocVersion === 1) {
-            await this.client.sendNotification('textDocument/didOpen', {
-                textDocument: { uri: CONSOLE_DOC_URI, languageId: 'r', version: 1, text },
-            });
+            try {
+                await this.client.sendNotification('textDocument/didOpen', {
+                    textDocument: { uri: CONSOLE_DOC_URI, languageId: 'r', version: 1, text },
+                });
+            } catch (err) {
+                // Not opened: the next call has to open it, not change it.
+                this.consoleDocVersion = 0;
+                throw err;
+            }
         } else {
             await this.client.sendNotification('textDocument/didChange', {
                 textDocument: { uri: CONSOLE_DOC_URI, version: this.consoleDocVersion },
@@ -663,36 +773,43 @@ export class Session implements vscode.Disposable {
 
     private async completeForConsole(id: number, text: string, offset: number): Promise<void> {
         let items: unknown = [];
+        let error: string | undefined;
         try {
             const position = await this.syncConsoleDoc(text, offset);
             items = (await this.client.sendRequest('textDocument/completion', { textDocument: { uri: CONSOLE_DOC_URI }, position })) ?? [];
         } catch (err) {
             this.output.appendLine(`Console completion failed: ${err}`);
+            error = String(err);
         }
-        this.ide.send({ type: 'complete_reply', id, items });
+        // An `error` tells the console this wasn't an answer, so it won't cache it.
+        this.ide.send({ type: 'complete_reply', id, items, ...(error !== undefined && { error }) });
     }
 
     /** Help for the completion the console has selected (`completionItem/resolve`), shown beside its menu. */
     private async resolveForConsole(id: number, item: unknown): Promise<void> {
         let resolved = item;
+        let error: string | undefined;
         try {
             resolved = (await this.client.sendRequest('completionItem/resolve', item)) ?? item;
         } catch (err) {
             this.output.appendLine(`Console completion help failed: ${err}`);
+            error = String(err);
         }
-        this.ide.send({ type: 'resolve_reply', id, item: resolved });
+        this.ide.send({ type: 'resolve_reply', id, item: resolved, ...(error !== undefined && { error }) });
     }
 
     /** The signature of the call around the console's cursor, shown under its input. */
     private async signatureForConsole(id: number, text: string, offset: number): Promise<void> {
         let help: unknown = null;
+        let error: string | undefined;
         try {
             const position = await this.syncConsoleDoc(text, offset);
             help = (await this.client.sendRequest('textDocument/signatureHelp', { textDocument: { uri: CONSOLE_DOC_URI }, position })) ?? null;
         } catch (err) {
             this.output.appendLine(`Console signature help failed: ${err}`);
+            error = String(err);
         }
-        this.ide.send({ type: 'signature_reply', id, help });
+        this.ide.send({ type: 'signature_reply', id, help, ...(error !== undefined && { error }) });
     }
 
     /** Shows the console terminal, creating it (attached to this session) if needed. */
@@ -713,10 +830,10 @@ export class Session implements vscode.Disposable {
                     '--ide',
                     String(this.ide.port),
                     // Read now, so a console reopened after a settings change gets them.
-                    ...consoleArgs(userConsoleSettings()),
+                    ...consoleArgs({ ...userConsoleSettings(), ...(this.selection && { 'startup.r_home': this.selection.rHome }) }),
                 ],
                 // In the environment, not argv: other users can see process arguments.
-                env: { BETTER_IDE_TOKEN: this.ide.token },
+                env: { ...rVariables(this.rEnv), BETTER_IDE_TOKEN: this.ide.token },
                 cwd: this.cwd,
                 iconPath: new vscode.ThemeIcon('terminal'),
                 // Its connection file, port and token are good for this session only.
@@ -847,9 +964,11 @@ export class Session implements vscode.Disposable {
         clearTimeout(this.detachTimer);
         // Stop R first: VS Code allows deactivation very little time, and
         // nothing else here may get to run before the extension host exits.
-        const crashed = !this.isRunning;
-        const exited = crashed ? Promise.resolve() : new Promise((resolve) => this.kernel.once('exit', resolve));
-        if (!crashed) {
+        const wasRunning = this.isRunning;
+        // A kernel that ended on its own with code 0 quit normally (`q()`): not a crash.
+        const crashed = !wasRunning && !endedCleanly(this.kernel.exitCode, this.kernel.signalCode);
+        const exited = !wasRunning ? Promise.resolve() : new Promise((resolve) => this.kernel.once('exit', resolve));
+        if (wasRunning) {
             this.requestShutdown();
         }
         if (this.debugSession) {
@@ -881,6 +1000,7 @@ export class Session implements vscode.Disposable {
             if (crashed && fs.existsSync(this.logFile)) {
                 // Kernel died on its own: keep its log for diagnosis.
                 fs.rmSync(this.connectionFile, { force: true });
+                fs.rmSync(this.connectionFile.replace(/\.json$/, '.startup.jsonl'), { force: true });
                 this.output.appendLine(`ark log kept at ${this.logFile}`);
             } else {
                 fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 3 });
