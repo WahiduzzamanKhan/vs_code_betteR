@@ -105,7 +105,6 @@ suite('Console settings: arguments', () => {
         assert.strictEqual(userSetValue({}), undefined);
         assert.strictEqual(userSetValue({ globalValue: 3 }), 3);
         assert.strictEqual(userSetValue({ globalValue: 3, workspaceValue: 4 }), 4);
-        assert.strictEqual(userSetValue({ globalValue: 3, workspaceValue: 4, workspaceFolderValue: 5 }), 5);
         assert.strictEqual(userSetValue({ workspaceValue: false }), false);
         assert.strictEqual(userSetValue({ globalValue: 0 }), 0);
         assert.strictEqual(userSetValue({ globalValue: '' }), '');

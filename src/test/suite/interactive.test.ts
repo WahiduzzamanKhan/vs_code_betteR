@@ -19,15 +19,16 @@ function writeWidget(name: string, tag: string): string {
     ].join('\n');
 }
 
-const pinged = (session: Session, tag: string) => () => session.htmlServer.requests.some((r) => r.endsWith(`/ping-${tag}`));
-
 suite('betteR interactive output: htmlwidgets, viewer and web apps', () => {
     let session: Session;
+    const served: string[] = [];
+    const pinged = (tag: string) => () => served.some((r) => r.endsWith(`/ping-${tag}`));
 
     suiteSetup(async () => {
         const doc = await vscode.workspace.openTextDocument(path.join(workspace(), 'analysis.R'));
         await vscode.window.showTextDocument(doc);
         session = await activateSession();
+        session.htmlServer.onDidServe((p) => served.push(p));
     });
 
     test('a plot-like htmlwidget (plotly, leaflet, ...) runs live in the R Plots history', async () => {
@@ -42,7 +43,7 @@ suite('betteR interactive output: htmlwidgets, viewer and web apps', () => {
         assert.ok(entry.html, 'entry is a live page, not an image');
         assert.strictEqual(entry.html.title, 'plotly');
         assert.ok(session.plots.isVisible);
-        await waitFor('widget JavaScript to run in the pane', pinged(session, 'plot'), (ok) => ok);
+        await waitFor('widget JavaScript to run in the pane', pinged('plot'), (ok) => ok);
 
         // It sits in the same history as static plots and can be removed.
         session.plots.removeCurrent();
@@ -54,7 +55,7 @@ suite('betteR interactive output: htmlwidgets, viewer and web apps', () => {
         session.execute('getOption("viewer")(file.path(wdir, "index.html"))');
         await waitFor('R Viewer to show the page', () => session.viewer.url, (u) => !!u && u.endsWith('/index.html'));
         assert.ok(session.viewer.isVisible);
-        await waitFor('page JavaScript to run in the Viewer', pinged(session, 'viewer'), (ok) => ok);
+        await waitFor('page JavaScript to run in the Viewer', pinged('viewer'), (ok) => ok);
     });
 
     test('a local web app (e.g. Shiny via browseURL) opens in the R Viewer', async () => {

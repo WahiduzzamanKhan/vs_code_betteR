@@ -30,8 +30,9 @@ const MIME: Record<string, string> = {
  */
 export class HtmlServer implements vscode.Disposable {
     private readonly roots = new Map<string, string>();
-    /** Paths requested so far (tests use this to see that pages really ran). */
-    readonly requests: string[] = [];
+    private readonly served = new vscode.EventEmitter<string>();
+    /** The path of each request, as it arrives (tests use this to see that pages really ran). */
+    readonly onDidServe = this.served.event;
 
     private constructor(
         private readonly server: http.Server,
@@ -50,7 +51,10 @@ export class HtmlServer implements vscode.Disposable {
         });
     }
 
-    /** Returns a URL that serves `file`, and the files next to it. */
+    /**
+     * Returns a local URL that serves `file`, and the files next to it, until
+     * `unregister` is called with that URL.
+     */
     register(file: string): string {
         const resolved = path.resolve(file);
         const token = crypto.randomBytes(12).toString('hex');
@@ -58,9 +62,14 @@ export class HtmlServer implements vscode.Disposable {
         return `http://127.0.0.1:${this.port}/${token}/${encodeURIComponent(path.basename(resolved))}`;
     }
 
+    /** Stops serving the folder `register` returned `url` for. */
+    unregister(url: string): void {
+        this.roots.delete(new URL(url).pathname.split('/')[1]);
+    }
+
     private serve(req: http.IncomingMessage, res: http.ServerResponse): void {
         const url = new URL(req.url ?? '/', 'http://localhost');
-        this.requests.push(url.pathname);
+        this.served.fire(url.pathname);
         const [, token, ...rest] = url.pathname.split('/');
         const root = this.roots.get(token);
         let relative: string;
@@ -95,6 +104,7 @@ export class HtmlServer implements vscode.Disposable {
 
     dispose(): void {
         this.server.close();
+        this.served.dispose();
     }
 }
 

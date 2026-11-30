@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 /**
  * The console's own settings (`config.toml`, see the console's README), as
  * `betteR.console.<key>` VS Code settings. The extension passes only the ones
- * the user has set (user, workspace or folder scope) to the console as
+ * the user has set (user or workspace scope) to the console as
  * `--set key=value`; the rest fall through to the console's `config.toml`.
  *
  * `startup.ark` is left out: in VS Code, `betteR.arkPath` decides the kernel.
@@ -32,18 +32,17 @@ export type ConsoleSettingValues = Partial<Record<ConsoleSettingKey, unknown>>;
 export interface InspectedValue {
     globalValue?: unknown;
     workspaceValue?: unknown;
-    workspaceFolderValue?: unknown;
 }
 
 /**
- * The value the user set, most specific scope first, or `undefined` if only
- * the default applies. A default doesn't count: it would hide `config.toml`.
+ * The value the user set, workspace first, or `undefined` if only the default
+ * applies. A default doesn't count: it would hide `config.toml`.
  */
 export function userSetValue(inspected: InspectedValue | undefined): unknown {
     if (!inspected) {
         return undefined;
     }
-    return inspected.workspaceFolderValue ?? inspected.workspaceValue ?? inspected.globalValue;
+    return inspected.workspaceValue ?? inspected.globalValue;
 }
 
 /** `key=value` for `--set`, or `undefined` for a value the console can't be given (an object, say). */

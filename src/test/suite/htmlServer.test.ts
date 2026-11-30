@@ -138,6 +138,19 @@ suite('betteR HtmlServer: file names with escapes and non-ASCII characters', () 
         assert.deepStrictEqual(await get(url), { status: 200, body: 'ok' });
     });
 
+    test('unregister stops serving the folder, and other registrations are unaffected', async () => {
+        const file = path.join(dir, 'gone.html');
+        const other = path.join(dir, 'kept.html');
+        fs.writeFileSync(file, 'gone');
+        fs.writeFileSync(other, 'kept');
+        const url = server.register(file);
+        const otherUrl = server.register(other);
+        assert.deepStrictEqual(await get(url), { status: 200, body: 'gone' });
+        server.unregister(url);
+        assert.strictEqual((await get(url)).status, 404);
+        assert.deepStrictEqual(await get(otherUrl), { status: 200, body: 'kept' });
+    });
+
     test('paths outside the registered folder stay out of reach', async () => {
         const file = path.join(dir, 'ok2.html');
         fs.writeFileSync(file, 'ok');

@@ -241,10 +241,30 @@ suite('betteR: shutting R down', () => {
                 () => 'started',
                 (err: Error) => err.message,
             );
-            assert.match(failure, /ark binary not found at /);
+            assert.match(failure, /betteR.arkPath points to /);
         } finally {
             await config.update('arkPath', undefined, vscode.ConfigurationTarget.Workspace);
             fs.rmSync(dir, { recursive: true, force: true });
+        }
+        const session = await api.ready();
+        assert.strictEqual(await session.evaluate<number>('1 + 1'), 2);
+    });
+
+    test('a missing betteR.consolePath is named, with the setting, and R still starts once it is fixed', async function () {
+        this.timeout(60_000);
+        const api = await extensionApi();
+        const missing = path.join(os.tmpdir(), `better-missing-${process.pid}`, 'better');
+        const config = vscode.workspace.getConfiguration('betteR');
+        try {
+            await config.update('consolePath', missing, vscode.ConfigurationTarget.Workspace);
+            await vscode.commands.executeCommand('betteR.restart');
+            const failure = await api.ready().then(
+                () => 'started',
+                (err: Error) => err.message,
+            );
+            assert.strictEqual(failure, `betteR.consolePath points to ${missing}, which doesn't exist.`);
+        } finally {
+            await config.update('consolePath', undefined, vscode.ConfigurationTarget.Workspace);
         }
         const session = await api.ready();
         assert.strictEqual(await session.evaluate<number>('1 + 1'), 2);

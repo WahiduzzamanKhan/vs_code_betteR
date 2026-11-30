@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { ArkDapBridge } from './dap';
-import { ConsoleNeeded } from './compat';
+import { ConsoleNeeded, SettingProblem } from './compat';
 import { offerInstall } from './install';
 import { EnvironmentExplorer, EnvNode, rExpression } from './environment';
 import { endedCleanly, Session, trackConsoleFocus } from './session';
@@ -104,6 +104,12 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
                 output.error(`Failed to start R session: ${err.message}`);
                 if (err instanceof ConsoleNeeded) {
                     void offerInstall(err.message, err.kind);
+                } else if (err instanceof SettingProblem) {
+                    void vscode.window.showErrorMessage(err.message, 'Open Settings').then((choice) => {
+                        if (choice) {
+                            void vscode.commands.executeCommand('workbench.action.openSettings', `betteR.${err.setting}`);
+                        }
+                    });
                 } else {
                     void vscode.window.showErrorMessage(`betteR: ${err.message}`);
                 }
