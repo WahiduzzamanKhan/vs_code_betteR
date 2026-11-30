@@ -24,8 +24,7 @@ jobs:
           - os: ubuntu-latest
             vscode: '1.106.0'
     steps:
-      # Side by side, as in development: the extension falls back to
-      # ../betteR/target/debug/better.
+      # Side by side, as in development; betteR.consolePath is set below.
       - uses: actions/checkout@v7
         with:
           path: vs_code_betteR

@@ -12,7 +12,7 @@ It works in standard VS Code and needs nothing installed into your R library: no
 
 - **A modern R console** in VS Code's terminal: syntax highlighting, completion that pops up as you type (from the live session, like the editor's) with each suggestion's help beside it, function signatures under the line, multi-line editing (Shift+Enter for a newline, or the key you choose), history search, `readline()` prompts and Ctrl-C interrupts.
 - **Live-session editor intelligence:** completion (including data frame columns and functions you've defined), signature help and hover help, from the same session as the console.
-- **Run code RStudio-style:** **Cmd+Enter** (Ctrl+Enter on Linux and Windows) runs the whole statement at the cursor (a function definition, a pipe chain) or the selection, then moves to the next statement.
+- **Run code RStudio-style:** **Cmd+Enter** (Ctrl+Enter on Linux and Windows) runs the whole statement at the cursor (a function definition, a pipe chain) or the selection, then moves to the next line.
 - **Real debugging:** `browser()`, `debug()` and gutter breakpoints stop in VS Code's debugger on the actual line of your file, with the variables pane, call stack and step buttons. You can also step by typing `n` or `c` in the console.
 - **Plots without httpgd:** an *R Plots* panel shows every plot sharp at its exact size, re-rendered when you resize the panel. It has history, Save as PNG/SVG, Remove and Clear.
 - **Interactive charts and apps:** plotly, leaflet and other htmlwidgets run live in the plots panel; DT tables, other widgets and Shiny apps run in an *R Viewer* panel.
@@ -67,7 +67,7 @@ To uninstall, run `code --uninstall-extension better.better-vscode`.
 
 ## Build from source
 
-You need Node.js 20 or newer with npm.
+You need Node.js 22 or newer with npm.
 
 ```sh
 git clone https://github.com/WahiduzzamanKhan/vs_code_betteR.git
@@ -91,7 +91,7 @@ Open a folder and then any `.R` file. betteR starts an R session in the folder a
 | Type directly into R | The **R** terminal |
 | Open or reopen the console | Click **R** in the status bar, or *betteR: Open R Console* |
 | Restart R | *betteR: Restart R Session* |
-| Detach the console but keep R running | Ctrl-D in the terminal; reopen it from the status bar |
+| Detach the console but keep R running | Ctrl-D in the terminal; reopen it from the status bar. Note: Help, F1, the Environment views, Plots and the debugger need the console terminal, so closing it makes those unavailable until you reopen it. |
 
 Code you run appears in the console exactly as if you'd typed it, and goes into its history.
 
@@ -152,6 +152,8 @@ All commands are in the Command Palette under **betteR**:
 | Select R Version | Click the **R** status bar item |
 | Restart R Session | |
 | Refresh R Environment | |
+| Filter Objects by Name (in the Environment view) | Cmd+Alt+F / Ctrl+Alt+F (in the view) |
+| Clear Filter (in the Environment view) | ✕ button in the filter box |
 | Clear R Environment | |
 
 ### Settings
@@ -187,7 +189,7 @@ The `betteR.console.*` settings change how the R console behaves. They are the c
 |---|---|---|---|
 | `betteR.console.startup.r_home` | path | *(empty)* | R installation to use. Empty: `$R_HOME`, else `R RHOME`. Passed to the R kernel; ignored when `betteR.arkPath` is set. |
 | `betteR.console.startup.banner` | `true`, `false` | `true` | The R version / ark / key-hint lines at startup. |
-| `betteR.console.startup.inline_plots` | `auto`, `iterm`, `kitty`, `sixel`, `none` | `auto` | How plots are drawn in the terminal. `auto` detects the terminal. |
+| `betteR.console.startup.inline_plots` | `auto`, `iterm`, `kitty`, `sixel`, `none` | `auto` | How plots are drawn in the terminal (only for bare `display_data` PNGs; IDE plots go to the Plots pane). `auto` detects the terminal. |
 | `betteR.console.completion.lsp` | `true`, `false` | `true` | Completions from ark's language server. |
 | `betteR.console.completion.popup` | `typing`, `tab` | `typing` | Show suggestions as you type, or only when Tab is pressed. |
 | `betteR.console.completion.min_chars` | 0–10 | `3` | Only with `popup` = `typing`: name characters typed before suggestions show. After `$`, `@` or `::` they always show. |
@@ -204,8 +206,8 @@ VS Code's terminal can't always pass Shift+Enter or Option+Enter through to the 
 
 ## Troubleshooting
 
-- **"Could not find `better`"**: install the console and make sure `better --version` works in a terminal. VS Code reads `PATH` when it starts, so after installing `better` or changing `PATH`, quit VS Code completely (all windows) and start it again. If VS Code was started from the Dock and doesn't see your shell's `PATH`, set `betteR.consolePath` to the full path, for example `~/.cargo/bin/better`. On Windows, the install script and `cargo install` both put it in `%USERPROFILE%\.cargo\bin\better.exe`; only `better.exe` is used, not a `better.cmd` or `.bat` wrapper.
-- **The R session doesn't start on Windows** (the *betteR* output channel lists the session log): R must be on your `PATH`, or `R_HOME` set, before VS Code starts, because the R installer sets up neither. See the [betteR Windows notes](https://github.com/WahiduzzamanKhan/betteR#windows) for setting `R_HOME`. For conda's R, also set the user environment variable `BETTER_STANDARD_DLL_SEARCH=1`.
+- **"The betteR console (`better`) isn't installed, or isn't on PATH"**: install the console and make sure `better --version` works in a terminal. VS Code reads `PATH` when it starts, so after installing `better` or changing `PATH`, restart VS Code. The extension also finds the console in its install directory (`$CARGO_HOME/bin` or `~/.cargo/bin`), so choosing *Start R* after installing works without restarting VS Code. If VS Code was started from the Dock and doesn't see your shell's `PATH`, set `betteR.consolePath` to the full path, for example `/Users/you/.cargo/bin/better`. On Windows, the install script and `cargo install` both put it in `%USERPROFILE%\`.cargo`\bin\better.exe`; only `better.exe` is used, not a `better.cmd` or `.bat` wrapper.
+- **The R session doesn't start on Windows** (the *betteR* output channel lists the session log): R must be on your `PATH`, or `R_HOME` set, before VS Code starts, because the R installer sets up neither. Set `betteR.console.startup.r_home` to your R installation to avoid changing environment variables. See the [betteR Windows notes](https://github.com/WahiduzzamanKhan/betteR#windows) for setting `R_HOME`. For conda's R, also set the user environment variable `BETTER_STANDARD_DLL_SEARCH=1`.
 - **Duplicate completions or errors from another R language server**: disable REditorSupport (see [Installation](#installation)).
 - **"The R session ended"**: R crashed or you ran `q()`. Choose *Restart R* in the notification. Session logs are listed in the *betteR* output channel (*View › Output*, then pick *betteR*).
 - **A breakpoint doesn't stop**: re-run the function definition with Cmd+Enter after setting the breakpoint, so R picks it up.
@@ -218,7 +220,7 @@ npm run compile
 npm test            # integration tests in a real VS Code (downloaded on first run)
 ```
 
-Open this folder in VS Code and press **F5** to start a development window with a sample workspace (`test-fixtures/workspace`). The development build looks for `better` on your `PATH`, then in `../betteR/target/debug/better` (`better.exe` on Windows). On Linux without a display, run the tests as `xvfb-run -a npm test`. On macOS, the plot tests need [XQuartz](https://www.xquartz.org) (`brew install --cask xquartz`), because CRAN's R uses it for `svg()`.
+Open this folder in VS Code and press **F5** to start a development window with a sample workspace (`test-fixtures/workspace`). The development build looks for `better` from the setting `betteR.consolePath`, then on `PATH`, then in the install directory (`$CARGO_HOME/bin` or `~/.cargo/bin`), then in `../betteR/target/debug/better` (`better.exe` on Windows). To use the debug build, set `betteR.consolePath` to it. On Linux without a display, run the tests as `xvfb-run -a npm test`. On macOS, the plot tests need [XQuartz](https://www.xquartz.org) (`brew install --cask xquartz`), because CRAN's R uses it for `svg()`.
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org). For branches and releases, see [CONTRIBUTING.md](CONTRIBUTING.md). Architecture and design notes are in [docs/design.md](docs/design.md).
 

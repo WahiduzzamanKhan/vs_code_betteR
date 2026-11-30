@@ -641,7 +641,7 @@ export class DataExplorerPanel {
     }
 }
 
-/** The session's open data explorers, keyed by ark's comm id. */
+/** The session's open data explorers. */
 export class DataExplorers implements vscode.Disposable {
     readonly panels = new Set<DataExplorerPanel>();
 

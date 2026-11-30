@@ -202,7 +202,7 @@
           "scope": "machine-overridable",
           "type": "string",
           "default": "",
-          "description": "Path to the better binary (console and built-in R kernel); `better.exe` on Windows. Empty: `better` (`better.exe` on Windows) on PATH, then ../betteR/target/debug/better."
+          "description": "Path to the better binary (console and built-in R kernel); `better.exe` on Windows. Empty: `better` (`better.exe` on Windows) on PATH, then the install directory (`$CARGO_HOME/bin` else `~/.cargo/bin`), then `../betteR/target/debug/better`."
         },
         "betteR.openConsoleOnStart": {
           "type": "boolean",
@@ -239,7 +239,7 @@
             "Sixel graphics.",
             "Don't draw plots in the terminal."
           ],
-          "markdownDescription": "How plots are drawn in the terminal. `auto` detects the terminal. A change reopens the console; R keeps running. Left unset, the console's `config.toml` decides.",
+          "markdownDescription": "How plots are drawn in the terminal (only for bare `display_data` PNGs; with a connected IDE every plot goes to the Plots pane). `auto` detects the terminal. A change reopens the console; R keeps running. Left unset, the console's `config.toml` decides.",
           "order": 12
         },
         "betteR.console.completion.lsp": {
@@ -315,7 +315,7 @@
             "Alt+Enter (Option+Enter on macOS) inserts a newline.",
             "Option+Enter on macOS; on Windows and Linux, the same as `alt_enter`."
           ],
-          "markdownDescription": "The one key that inserts a newline in the R console; the others run the line like Enter. In VS Code the extension binds the chosen key itself, so it works whatever `#terminal.integrated.macOptionIsMeta#` and the kitty keyboard protocol are set to. The new key takes effect at once; the console's banner names it after a restart. Left unset, VS Code uses Shift+Enter and the console's `config.toml` decides the rest.",
+          "markdownDescription": "The one key that inserts a newline in the R console; the others run the line like Enter. In VS Code the extension binds the chosen key itself, so it works whatever `#terminal.integrated.macOptionIsMeta#` and the kitty keyboard protocol are set to. The new key takes effect at once; the console's banner names it after a restart. Left unset, VS Code uses Shift+Enter; the console's `config.toml` is ignored here because the extension owns the key bindings.",
           "order": 19
         },
         "betteR.console.history.size": {

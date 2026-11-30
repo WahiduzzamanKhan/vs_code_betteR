@@ -17,7 +17,7 @@ export interface SentMessage {
 /** A connection that hasn't sent a valid `hello` by then is dropped. */
 const HELLO_TIMEOUT_MS = 10_000;
 /** Longest `hello` line accepted; anything longer is not the console. */
-const HELLO_MAX_BYTES = 4096;
+const HELLO_MAX_CHARS = 4096;
 
 /**
  * Server end of the channel to the terminal console (`better --ide <port>`).
@@ -77,7 +77,7 @@ export class IdeChannel implements vscode.Disposable {
             pending += chunk;
             const newline = pending.indexOf('\n');
             if (newline < 0) {
-                if (pending.length > HELLO_MAX_BYTES) {
+                if (pending.length > HELLO_MAX_CHARS) {
                     socket.destroy();
                 }
                 return;
