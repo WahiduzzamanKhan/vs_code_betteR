@@ -180,6 +180,17 @@ const SVG_DEVICE_PROBE = `local({
 const STDERR_TAIL_CHARS = 4000;
 
 /**
+ * How long a request sent to the console is waited for after its deadline:
+ * the console answers one it dropped at the deadline, and that answer has to
+ * get here. Only an older console (which ignores deadlines) or a request
+ * already handed to R before its deadline takes longer.
+ */
+const REQUEST_GRACE_MS = 3_000;
+
+/** A request sent to the console, waiting for its reply. */
+type Pending<T> = { resolve: (result: T) => void; reject: (e: Error) => void };
+
+/**
  * One ark kernel shared by every view: the extension owns the process and its
  * connection file; the editor's language client and the terminal console both
  * attach to it. The console holds ark's debugger comm and reports to us over
@@ -200,16 +211,16 @@ export class Session implements vscode.Disposable {
     readonly help = new HelpPanel();
     readonly dataExplorers: DataExplorers;
     private nextHelpId = 1;
-    private readonly pendingHelp = new Map<number, (found: boolean) => void>();
+    private readonly pendingHelp = new Map<number, Pending<boolean>>();
     private nextRenderId = 1;
     private readonly killOnHostExit = () => {
         if (this.isRunning) {
             this.kernel.kill('SIGKILL');
         }
     };
-    private readonly pendingRenders = new Map<number, { resolve: (img: PlotImage) => void; reject: (e: Error) => void }>();
+    private readonly pendingRenders = new Map<number, Pending<PlotImage>>();
     private nextRpcId = 1;
-    private readonly pendingRpcs = new Map<number, { resolve: (result: unknown) => void; reject: (e: Error) => void }>();
+    private readonly pendingRpcs = new Map<number, Pending<unknown>>();
     private readonly variablesEvents = new vscode.EventEmitter<{ method: string; params: unknown }>();
     /** ark's variables comm: `refresh` (full list) or `update` (diff) after each execution. */
     readonly onVariablesEvent = this.variablesEvents.event;
@@ -518,8 +529,7 @@ export class Session implements vscode.Disposable {
                 if (error) {
                     this.output.appendLine(`Help lookup failed: ${error.message ?? 'unknown error'}`);
                 }
-                this.pendingHelp.get(msg.id as number)?.(msg.found === true);
-                this.pendingHelp.delete(msg.id as number);
+                this.pendingHelp.get(msg.id as number)?.resolve(msg.found === true);
                 break;
             }
             // Only data explorers are forwarded; protocol-1 consoles still name
@@ -547,7 +557,6 @@ export class Session implements vscode.Disposable {
                 break;
             case 'comm_rpc_reply': {
                 const pending = this.pendingRpcs.get(msg.id as number);
-                this.pendingRpcs.delete(msg.id as number);
                 const error = msg.error as { message?: string } | null | undefined;
                 if (error) {
                     pending?.reject(new Error(error.message ?? 'R request failed'));
@@ -565,7 +574,6 @@ export class Session implements vscode.Disposable {
             }
             case 'plot_render_reply': {
                 const pending = this.pendingRenders.get(msg.id as number);
-                this.pendingRenders.delete(msg.id as number);
                 const result = msg.result as PlotImage | null;
                 if (result?.data) {
                     pending?.resolve(result);
@@ -615,11 +623,7 @@ export class Session implements vscode.Disposable {
             return undefined;
         }
         const id = this.nextHelpId++;
-        const found = await new Promise<boolean>((resolve) => {
-            const timer = setTimeout(() => (this.pendingHelp.delete(id), resolve(false)), 10_000);
-            this.pendingHelp.set(id, (ok) => (clearTimeout(timer), resolve(ok)));
-            this.ide.send({ type: 'help_topic', id, topic });
-        });
+        const found = await this.request(this.pendingHelp, { type: 'help_topic', id, topic }, 10_000, () => new Error()).catch(() => false);
         return found ? topic : undefined;
     }
 
@@ -642,23 +646,49 @@ export class Session implements vscode.Disposable {
             }
         }
         const id = this.nextRenderId++;
-        return new Promise((resolve, reject) => {
-            const timer = setTimeout(() => {
-                this.pendingRenders.delete(id);
-                reject(new Error('Plot render timed out'));
-            }, 15_000);
-            this.pendingRenders.set(id, {
-                resolve: (img) => (clearTimeout(timer), resolve(img)),
-                reject: (err) => (clearTimeout(timer), reject(err)),
+        const message = {
+            type: 'plot_render',
+            id,
+            comm_id: commId,
+            size: { width: size.width, height: size.height },
+            pixel_ratio: pixelRatio,
+            format,
+        };
+        return this.request(this.pendingRenders, message, 15_000, () => new Error('Plot render timed out'));
+    }
+
+    /**
+     * Sends `message`, a request whose reply settles `pending.get(message.id)`,
+     * so that one reported as failed never runs later. It goes with a deadline
+     * `timeoutMs` away, which the console honours (from 0.3.0; older ones
+     * ignore it): it drops a request it couldn't hand to R in time, unrun, and
+     * answers with an error saying so. At the deadline, a request still queued
+     * here (no console attached) is withdrawn and fails with `timedOut(true)`.
+     * One the console has is given `REQUEST_GRACE_MS` more for that answer;
+     * after that it fails with `timedOut(false)`, as one that may still run.
+     */
+    private request<T>(
+        pending: Map<number, Pending<T>>,
+        message: IdeMessage & { id: number },
+        timeoutMs: number,
+        timedOut: (neverSent: boolean) => Error,
+    ): Promise<T> {
+        const id = message.id;
+        return new Promise<T>((resolve, reject) => {
+            let timer: NodeJS.Timeout | undefined;
+            const settle = () => (clearTimeout(timer), pending.delete(id));
+            pending.set(id, {
+                resolve: (result) => (settle(), resolve(result)),
+                reject: (err) => (settle(), reject(err)),
             });
-            this.ide.send({
-                type: 'plot_render',
-                id,
-                comm_id: commId,
-                size: { width: size.width, height: size.height },
-                pixel_ratio: pixelRatio,
-                format,
-            });
+            const sent = this.ide.send(message, Date.now() + timeoutMs);
+            timer = setTimeout(() => {
+                if (sent.withdraw()) {
+                    pending.get(id)?.reject(timedOut(true));
+                } else {
+                    timer = setTimeout(() => pending.get(id)?.reject(timedOut(false)), REQUEST_GRACE_MS);
+                }
+            }, timeoutMs);
         });
     }
 
@@ -674,18 +704,12 @@ export class Session implements vscode.Disposable {
         timeoutMs = 15_000,
     ): Promise<T> {
         const id = this.nextRpcId++;
-        return new Promise<T>((resolve, reject) => {
-            const timer = setTimeout(() => {
-                this.pendingRpcs.delete(id);
-                reject(new Error(`R did not answer \`${method}\` (busy?)`));
-            }, timeoutMs);
-            this.pendingRpcs.set(id, {
-                resolve: (result) => (clearTimeout(timer), resolve(result as T)),
-                reject: (err) => (clearTimeout(timer), reject(err)),
-            });
-            const target = typeof comm === 'string' ? { comm } : { comm_id: comm.id };
-            this.ide.send({ type: 'comm_rpc', id, ...target, method, params });
-        });
+        const target = typeof comm === 'string' ? { comm } : { comm_id: comm.id };
+        return this.request(this.pendingRpcs, { type: 'comm_rpc', id, ...target, method, params }, timeoutMs, (neverSent) =>
+            neverSent
+                ? new Error(`The R console isn't open, so \`${method}\` was not run`)
+                : new Error(`R did not answer \`${method}\` in time (busy?). It may still run when R is idle.`),
+        ) as Promise<T>;
     }
 
     /** Evaluates R code silently in the global env (no console echo) and returns its value as JSON. */
@@ -976,11 +1000,9 @@ export class Session implements vscode.Disposable {
         }
         // Nothing will answer these now; don't leave them waiting for their timeouts.
         const gone = new Error('The R session ended');
-        for (const pending of [...this.pendingRpcs.values(), ...this.pendingRenders.values()]) {
+        for (const pending of [...this.pendingRpcs.values(), ...this.pendingRenders.values(), ...this.pendingHelp.values()]) {
             pending.reject(gone);
         }
-        this.pendingRpcs.clear();
-        this.pendingRenders.clear();
         this.disposables.forEach((d) => d.dispose());
         if (!keepTerminal) {
             this.closeTerminal();

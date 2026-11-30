@@ -6,6 +6,14 @@ import { ProtocolProblem, protocolProblem } from './compat';
 /** A message on the console channel (JSON lines over loopback TCP). */
 export type IdeMessage = { type: string; [key: string]: unknown };
 
+type QueuedMessage = { message: IdeMessage; deadline?: number };
+
+/** What `IdeChannel.send` returns. */
+export interface SentMessage {
+    /** Takes the message back if it is still queued; true if it was (it will never be sent). */
+    withdraw(): boolean;
+}
+
 /** A connection that hasn't sent a valid `hello` by then is dropped. */
 const HELLO_TIMEOUT_MS = 10_000;
 /** Longest `hello` line accepted; anything longer is not the console. */
@@ -23,10 +31,14 @@ const HELLO_MAX_BYTES = 4096;
  *
  * Messages sent while no console is connected are queued and delivered when
  * one connects, so Run Selection works while the console is still starting.
+ * A request sent with a deadline carries what is left of it as `timeout_ms`,
+ * counted when it is written; the console drops it, unrun, once that is up.
+ * One still queued can be withdrawn, and one queued past its deadline is
+ * never written: a request the extension gave up on must not run later.
  */
 export class IdeChannel implements vscode.Disposable {
     private socket: net.Socket | undefined;
-    private readonly outbox: string[] = [];
+    private readonly outbox: QueuedMessage[] = [];
     private readonly messages = new vscode.EventEmitter<IdeMessage>();
     readonly onMessage = this.messages.event;
     private readonly incompatible = new vscode.EventEmitter<ProtocolProblem>();
@@ -134,8 +146,8 @@ export class IdeChannel implements vscode.Disposable {
             }
         });
         onData('');
-        for (const line of this.outbox.splice(0)) {
-            socket.write(line);
+        for (const queued of this.outbox.splice(0)) {
+            this.write(socket, queued);
         }
     }
 
@@ -149,13 +161,39 @@ export class IdeChannel implements vscode.Disposable {
         this.socket = undefined;
     }
 
-    send(message: IdeMessage): void {
-        const line = JSON.stringify(message) + '\n';
+    /**
+     * Sends `message` now, or when a console connects. With a `deadline`
+     * (`Date.now()` milliseconds), the console gets the time left as
+     * `timeout_ms`, and the message is dropped if that is up before it can be
+     * written. The result withdraws it while it is still queued here.
+     */
+    send(message: IdeMessage, deadline?: number): SentMessage {
+        const queued: QueuedMessage = { message, deadline };
         if (this.socket) {
-            this.socket.write(line);
-        } else {
-            this.outbox.push(line);
+            this.write(this.socket, queued);
+            return { withdraw: () => false };
         }
+        this.outbox.push(queued);
+        return {
+            withdraw: () => {
+                const i = this.outbox.indexOf(queued);
+                if (i >= 0) {
+                    this.outbox.splice(i, 1);
+                }
+                return i >= 0;
+            },
+        };
+    }
+
+    private write(socket: net.Socket, { message, deadline }: QueuedMessage): void {
+        if (deadline !== undefined) {
+            const left = deadline - Date.now();
+            if (left <= 0) {
+                return;
+            }
+            message = { ...message, timeout_ms: left };
+        }
+        socket.write(JSON.stringify(message) + '\n');
     }
 
     dispose(): void {

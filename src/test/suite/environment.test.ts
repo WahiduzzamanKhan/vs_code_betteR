@@ -131,6 +131,21 @@ suite('betteR environment explorer: the live session in the side bar', () => {
         }
     });
 
+    test('a request R is too busy to take in time fails, and never runs later', async () => {
+        session.execute('Sys.sleep(4)');
+        // Let the console hand the sleep to R first.
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const started = Date.now();
+        await assert.rejects(
+            session.commRpc('ui', 'evaluate_code', { code: 'assign("late_request", TRUE, envir = globalenv())' }, 1_000),
+            // The console's own answer, not the extension's backstop ("may still run").
+            /stayed busy, so `evaluate_code` was not run/,
+        );
+        assert.ok(Date.now() - started < 3_000, `answered at the deadline, not when R was idle (${Date.now() - started} ms)`);
+        // Answered once the sleep is over, after anything still queued.
+        assert.strictEqual(await session.evaluate('exists("late_request")'), false);
+    });
+
     test('removing an object updates the view at once, without running anything', async function () {
         // Replaces a vscode.window function, which only reaches an extension
         // loaded from this repo (see BETTER_TEST_EXTENSION in runTest.ts).
@@ -372,7 +387,7 @@ suite('betteR environment explorer: after Restart R', () => {
 
         // R stops answering: the state read and another request wait for an answer that never comes.
         const send = old.ide.send.bind(old.ide);
-        old.ide.send = (msg) => (msg.type === 'comm_rpc' ? undefined : send(msg));
+        old.ide.send = (msg, deadline) => (msg.type === 'comm_rpc' ? { withdraw: () => false } : send(msg, deadline));
         const stuck = explorer.refreshState();
         const pending = old.evaluate('1').then(
             () => 'answered',
