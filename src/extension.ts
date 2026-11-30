@@ -3,7 +3,7 @@ import { ArkDapBridge } from './dap';
 import { ConsoleNeeded } from './compat';
 import { offerInstall } from './install';
 import { EnvironmentExplorer, EnvNode, rExpression } from './environment';
-import { Session, trackConsoleFocus } from './session';
+import { endedCleanly, Session, trackConsoleFocus } from './session';
 import { settingChange } from './consoleSettings';
 import { RIG_INSTALL_URL, RigVersion, rHomeOfFolder, rHomeOf, rigList, sameRHome } from './rig';
 
@@ -35,9 +35,20 @@ export function activate(context: vscode.ExtensionContext): BetteRApi {
         status.show();
     };
 
-    const onUnexpectedExit = (session: Session) => {
+    const onUnexpectedExit = (session: Session, code: number | null, signal: NodeJS.Signals | null) => {
         if (active === session) {
             active = undefined;
+        }
+        if (endedCleanly(code, signal)) {
+            // R quit (`q()`): not a crash, so no reason, warning or kept log.
+            setStatus('$(debug-disconnect) R', 'R session ended');
+            explorer.attach(undefined);
+            output.appendLine('R session ended.');
+            void vscode.window
+                .showInformationMessage('The R session ended.', 'Restart R')
+                .then((choice) => choice && vscode.commands.executeCommand('betteR.restart'));
+            void session.dispose();
+            return;
         }
         const reason = session.exitReason();
         setStatus('$(debug-disconnect) R', reason ? `R session ended: ${reason}` : 'R session ended');
