@@ -161,7 +161,7 @@ export class PlotsPanel implements vscode.Disposable {
             'betteR.plots',
             'R Plots',
             { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
-            { enableScripts: true, retainContextWhenHidden: true },
+            { enableScripts: true, localResourceRoots: [], retainContextWhenHidden: true },
         );
         this.panel.webview.html = this.html();
         this.panel.webview.onDidReceiveMessage((msg) => this.onMessage(msg));
@@ -266,7 +266,7 @@ export class PlotsPanel implements vscode.Disposable {
             const image = await this.host.renderPlot(entry.commId, size, format === 'png' ? 2 : 1, format);
             await vscode.workspace.fs.writeFile(uri, Buffer.from(image.data, 'base64'));
         } catch (err) {
-            void vscode.window.showErrorMessage(`Couldn't save the plot: ${err instanceof Error ? err.message : String(err)}`);
+            void vscode.window.showErrorMessage(`betteR: Couldn't save the plot: ${err instanceof Error ? err.message : String(err)}`);
         }
     }
 

@@ -433,7 +433,7 @@ export class HelpPanel implements vscode.Disposable {
             'betteR.help',
             'R Help',
             { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
-            { enableScripts: true, retainContextWhenHidden: true },
+            { enableScripts: true, localResourceRoots: [], retainContextWhenHidden: true },
         );
         this.panel.webview.html = this.html();
         this.panel.webview.onDidReceiveMessage((msg: { type: string; url?: string; title?: string; text?: string; theme?: HelpTheme }) => {
@@ -518,7 +518,7 @@ export class HelpPanel implements vscode.Disposable {
     <button id="back" title="Back" disabled>&#9664;</button>
     <button id="forward" title="Forward" disabled>&#9654;</button>
     <span id="title"></span>
-    <button id="find-open" title="Find (${process.platform === 'darwin' ? '⌘F' : 'Ctrl+F'})">Find</button>
+    <button id="find-open" title="Find">Find</button>
     <button id="browser" title="Open in your browser">Open in Browser</button>
   </div>
   <div class="page">
@@ -534,6 +534,9 @@ export class HelpPanel implements vscode.Disposable {
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
   const frame = document.getElementById('frame');
+  // The keyboard shortcuts' platform, detected here in the webview: the extension host can be on another OS (a remote).
+  const mac = /Mac/.test(navigator.platform);
+  document.getElementById('find-open').title = 'Find (' + (mac ? '⌘F' : 'Ctrl+F') + ')';
   for (const id of ['back', 'forward', 'browser']) {
     document.getElementById(id).onclick = () => vscode.postMessage({ type: id });
   }

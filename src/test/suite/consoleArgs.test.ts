@@ -160,7 +160,8 @@ function when(clause: string, context: Record<string, unknown>): boolean {
         const term = part.trim();
         let m = /^(\S+) =~ \/(.*)\/$/.exec(term);
         if (m) {
-            return new RegExp(m[2]).test(String(context[m[1]] ?? ''));
+            const value = context[m[1]];
+            return new RegExp(m[2]).test(typeof value === 'string' ? value : '');
         }
         m = /^(\S+) (==|!=) (\S+)$/.exec(term);
         if (m) {

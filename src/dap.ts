@@ -59,7 +59,7 @@ export class ArkDapBridge implements vscode.DebugAdapter {
             try {
                 this.forward(JSON.parse(raw) as DapMessage);
             } catch (err) {
-                this.log?.error(`Dropped a bad frame from the R debugger: ${err instanceof Error ? err.message : err}`);
+                this.log?.error(`Dropped a bad frame from the R debugger: ${err instanceof Error ? err.message : String(err)}`);
             }
         }
     }
@@ -88,7 +88,7 @@ export class ArkDapBridge implements vscode.DebugAdapter {
     }
 
     private emit(message: DapMessage): void {
-        this.emitter.fire({ seq: 0, ...message } as vscode.DebugProtocolMessage);
+        this.emitter.fire({ seq: 0, ...message });
     }
 
     dispose(): void {

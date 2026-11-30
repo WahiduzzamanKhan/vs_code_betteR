@@ -30,7 +30,7 @@ export class ViewerPanel implements vscode.Disposable {
                 'betteR.viewer',
                 'R Viewer',
                 { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
-                { enableScripts: true, retainContextWhenHidden: true },
+                { enableScripts: true, localResourceRoots: [], retainContextWhenHidden: true },
             );
             this.panel.webview.html = this.html();
             this.panel.webview.onDidReceiveMessage((msg: { type: string }) => {

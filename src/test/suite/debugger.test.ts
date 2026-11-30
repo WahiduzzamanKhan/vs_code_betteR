@@ -186,7 +186,7 @@ suite('betteR debugger: launching and bridge errors', () => {
         await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
         const bridge = new ArkDapBridge((server.address() as net.AddressInfo).port, () => false, log);
         const received: { event?: string }[] = [];
-        bridge.onDidSendMessage((m) => received.push(m as { event?: string }));
+        bridge.onDidSendMessage((m) => received.push(m));
         await waitFor('the good frame', () => received.length, (n) => n > 0, 10_000);
         assert.strictEqual(received[0].event, 'output');
         assert.strictEqual(errors.length, 1);

@@ -261,7 +261,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
     private readonly views: vscode.TreeView<EnvNode>[];
     private readonly disposables: vscode.Disposable[] = [];
 
-    constructor() {
+    constructor(private readonly output: vscode.LogOutputChannel) {
         this.environment = new Provider(
             () => this.environmentRoots(),
             (node) => this.inspect(node),
@@ -499,9 +499,9 @@ export class EnvironmentExplorer implements vscode.Disposable {
                 searchVersions: arr(raw.search_versions as string[]),
                 namespaces: arr(raw.namespaces as string[]),
                 namespaceVersions: arr(raw.namespace_versions as string[]),
-                rVersion: String(raw.r_version ?? ''),
-                platform: String(raw.platform ?? ''),
-                wd: String(raw.wd ?? ''),
+                rVersion: typeof raw.r_version === 'string' ? raw.r_version : '',
+                platform: typeof raw.platform === 'string' ? raw.platform : '',
+                wd: typeof raw.wd === 'string' ? raw.wd : '',
             };
             const hiddenChanged = JSON.stringify(hidden) !== JSON.stringify(this.hidden);
             this.state = state;
@@ -529,8 +529,9 @@ export class EnvironmentExplorer implements vscode.Disposable {
             }
             // Not awaited: reading it mustn't hold up the next refresh.
             void this.updateMemory();
-        } catch {
+        } catch (err) {
             // R is busy or the console isn't connected yet; the next prompt retries.
+            this.output.debug(`Couldn't read the R session's state: ${err instanceof Error ? err.message : String(err)}`);
             if (session === this.session) {
                 this.stale = true;
             }
@@ -568,8 +569,9 @@ export class EnvironmentExplorer implements vscode.Disposable {
             if (session === this.session) {
                 this.onVariablesEvent('refresh', list, false);
             }
-        } catch {
+        } catch (err) {
             // Shown as stale; the next prompt updates it.
+            this.output.warn(`Couldn't refresh the variables: ${err instanceof Error ? err.message : String(err)}`);
         }
         await this.refreshState(true);
     }

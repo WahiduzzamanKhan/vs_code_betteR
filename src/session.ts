@@ -5,7 +5,7 @@ import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { LanguageClient, LanguageClientOptions, ServerOptions, State } from 'vscode-languageclient/node';
+import { LanguageClient, LanguageClientOptions, Range as LspRange, ServerOptions, State } from 'vscode-languageclient/node';
 import { executableName, existingFile, findInstalled, findOnPath } from './binary';
 import { failureReasonIn } from './arkLog';
 import { ConsoleNeeded, checkConsoleVersion } from './compat';
@@ -284,7 +284,7 @@ export class Session implements vscode.Disposable {
                 }
             }),
             ide.onIncompatible((problem) => {
-                output.appendLine(problem.message);
+                output.error(problem.message);
                 if (problem.update === 'console') {
                     // The running console (`better.exe`) can't be replaced on Windows: stop R first.
                     void offerInstall(problem.message, 'update', undefined, () => this.dispose());
@@ -337,7 +337,7 @@ export class Session implements vscode.Disposable {
         }
         const [kernelCommand, kernelArgs] = arkOverride ? [arkOverride, []] : [consolePath, ['--kernel']];
         // Installed separately, so it may be from an older release.
-        await checkConsoleVersion(consolePath, (line) => output.appendLine(line));
+        await checkConsoleVersion(consolePath, (line) => output.info(line));
 
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'better-vscode-'));
         // What a failed start has to undo, until a Session owns it.
@@ -377,10 +377,10 @@ export class Session implements vscode.Disposable {
             // The kernel's half of the `betteR.console.*` settings (startup.r_home).
             const kernelSettings = kernelSetArgs(settings, Boolean(arkOverride));
             if (selection) {
-                output.appendLine(`R: ${selection.name ?? selection.rHome}${selection.version ? ` (${selection.version})` : ''}, R_HOME=${selection.rHome}`);
+                output.info(`R: ${selection.name ?? selection.rHome}${selection.version ? ` (${selection.version})` : ''}, R_HOME=${selection.rHome}`);
             }
-            output.appendLine(`Starting R kernel: ${[kernelCommand, ...kernelArgs, ...kernelSettings].join(' ')}`);
-            output.appendLine(`Connection file: ${connectionFile}`);
+            output.info(`Starting R kernel: ${[kernelCommand, ...kernelArgs, ...kernelSettings].join(' ')}`);
+            output.info(`Connection file: ${connectionFile}`);
             const kernel = cp.spawn(
                 kernelCommand,
                 // `--set` last: `--kernel` has to come first, and the tests find
@@ -395,7 +395,7 @@ export class Session implements vscode.Disposable {
                     logFile,
                     ...kernelSettings,
                 ],
-                { cwd, stdio: ['ignore', 'ignore', 'pipe'], ...(env && { env }) },
+                { cwd, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, ...(env && { env }) },
             );
 
             let stderrTail = '';
@@ -404,15 +404,17 @@ export class Session implements vscode.Disposable {
             kernel.stderr?.setEncoding('utf8');
             kernel.stderr?.on('data', (chunk: string) => {
                 for (const line of chunk.split(/\r?\n/).filter((l) => l.trim())) {
-                    output.appendLine(`ark stderr: ${line}`);
+                    output.warn(`ark stderr: ${line}`);
                 }
                 stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
             });
 
+            // `windowsHide` isn't in ExecutableOptions' type, but the client passes these options on to child_process.spawn.
+            const serverExecOptions = { cwd, windowsHide: true, ...(env && { env }) };
             const serverOptions: ServerOptions = {
                 command: consolePath,
                 args: ['--lsp-stdio', '--connection-file', connectionFile],
-                options: { cwd, ...(env && { env }) },
+                options: serverExecOptions,
             };
             const clientOptions: LanguageClientOptions = {
                 documentSelector: [
@@ -432,7 +434,12 @@ export class Session implements vscode.Disposable {
             const started = session;
 
             kernel.on('exit', (code, signal) => {
-                output.appendLine(`ark exited (code ${code}, signal ${signal})`);
+                const message = `ark exited (code ${code}, signal ${signal})`;
+                if (endedCleanly(code, signal)) {
+                    output.info(message);
+                } else {
+                    output.warn(message);
+                }
                 if (!started.disposed) {
                     onUnexpectedExit(started, code, signal);
                 }
@@ -443,10 +450,10 @@ export class Session implements vscode.Disposable {
                 kernel.once('spawn', resolve);
                 kernel.once('error', (err) => reject(new Error(`Couldn't start the R kernel ${kernelCommand}: ${err.message}`)));
             });
-            kernel.on('error', (err) => output.appendLine(`ark: ${err.message}`));
+            kernel.on('error', (err) => output.error(`ark: ${err.message}`));
 
             await client.start();
-            output.appendLine('Language client connected to ark.');
+            output.info('Language client connected to ark.');
             return session;
         } catch (err) {
             if (session) {
@@ -478,7 +485,7 @@ export class Session implements vscode.Disposable {
 
     /** Writes a failed background task to the betteR channel, not the extension host's unhandled rejections. */
     private logFailure(what: string, task: Promise<unknown>): void {
-        task.catch((err) => this.output.appendLine(`${what} failed: ${(err as Error)?.message ?? err}`));
+        task.catch((err) => this.output.error(`${what} failed: ${(err as Error)?.message ?? err}`));
     }
 
     private onIdeMessage(msg: IdeMessage): void {
@@ -527,7 +534,7 @@ export class Session implements vscode.Disposable {
                 // Consoles before the `error` field just answer `found: false`.
                 const error = msg.error as { message?: string } | null | undefined;
                 if (error) {
-                    this.output.appendLine(`Help lookup failed: ${error.message ?? 'unknown error'}`);
+                    this.output.warn(`Help lookup failed: ${error.message ?? 'unknown error'}`);
                 }
                 this.pendingHelp.get(msg.id as number)?.resolve(msg.found === true);
                 break;
@@ -802,7 +809,7 @@ export class Session implements vscode.Disposable {
             const position = await this.syncConsoleDoc(text, offset);
             items = (await this.client.sendRequest('textDocument/completion', { textDocument: { uri: CONSOLE_DOC_URI }, position })) ?? [];
         } catch (err) {
-            this.output.appendLine(`Console completion failed: ${err}`);
+            this.output.warn(`Console completion failed: ${String(err)}`);
             error = String(err);
         }
         // An `error` tells the console this wasn't an answer, so it won't cache it.
@@ -816,7 +823,7 @@ export class Session implements vscode.Disposable {
         try {
             resolved = (await this.client.sendRequest('completionItem/resolve', item)) ?? item;
         } catch (err) {
-            this.output.appendLine(`Console completion help failed: ${err}`);
+            this.output.warn(`Console completion help failed: ${String(err)}`);
             error = String(err);
         }
         this.ide.send({ type: 'resolve_reply', id, item: resolved, ...(error !== undefined && { error }) });
@@ -830,7 +837,7 @@ export class Session implements vscode.Disposable {
             const position = await this.syncConsoleDoc(text, offset);
             help = (await this.client.sendRequest('textDocument/signatureHelp', { textDocument: { uri: CONSOLE_DOC_URI }, position })) ?? null;
         } catch (err) {
-            this.output.appendLine(`Console signature help failed: ${err}`);
+            this.output.warn(`Console signature help failed: ${String(err)}`);
             error = String(err);
         }
         this.ide.send({ type: 'signature_reply', id, help, ...(error !== undefined && { error }) });
@@ -898,7 +905,7 @@ export class Session implements vscode.Disposable {
 
     private async statementRange(doc: vscode.TextDocument, position: vscode.Position): Promise<vscode.Range | undefined> {
         try {
-            const result = await this.client.sendRequest<{ kind: string; range?: unknown }>(
+            const result = await this.client.sendRequest<{ kind: string; range?: LspRange }>(
                 'positron/textDocument/statementRange',
                 {
                     textDocument: { uri: doc.uri.toString(), version: doc.version },
@@ -906,7 +913,7 @@ export class Session implements vscode.Disposable {
                 },
             );
             if (result?.kind === 'success' && result.range) {
-                return this.client.protocol2CodeConverter.asRange(result.range as any);
+                return this.client.protocol2CodeConverter.asRange(result.range);
             }
         } catch {
             // Fall back to the current line.
@@ -935,10 +942,10 @@ export class Session implements vscode.Disposable {
                 stdio: 'ignore',
                 windowsHide: true,
             });
-            helper.on('error', (err) => this.output.appendLine(`Shutdown request failed: ${err.message}`));
+            helper.on('error', (err) => this.output.warn(`Shutdown request failed: ${err.message}`));
             helper.unref();
         } catch (err) {
-            this.output.appendLine(`Shutdown request failed: ${(err as Error).message}`);
+            this.output.warn(`Shutdown request failed: ${(err as Error).message}`);
         }
     }
 
@@ -1014,7 +1021,7 @@ export class Session implements vscode.Disposable {
         }
         await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3000))]);
         if (this.isRunning) {
-            this.output.appendLine('R did not shut down in time; killing it.');
+            this.output.warn('R did not shut down in time; killing it.');
             this.kernel.kill('SIGKILL');
         }
         process.off('exit', this.killOnHostExit);
@@ -1023,13 +1030,13 @@ export class Session implements vscode.Disposable {
                 // Kernel died on its own: keep its log for diagnosis.
                 fs.rmSync(this.connectionFile, { force: true });
                 fs.rmSync(this.connectionFile.replace(/\.json$/, '.startup.jsonl'), { force: true });
-                this.output.appendLine(`ark log kept at ${this.logFile}`);
+                this.output.info(`ark log kept at ${this.logFile}`);
             } else {
                 fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 3 });
             }
         } catch (err) {
             // Restart goes on: the next session uses a new directory.
-            this.output.appendLine(`Couldn't remove ${this.dir}: ${(err as Error).message}`);
+            this.output.warn(`Couldn't remove ${this.dir}: ${(err as Error).message}`);
         }
     }
 }

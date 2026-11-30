@@ -49,7 +49,7 @@ export function parseRigList(stdout: string): RigVersion[] {
         }
     }
     if (parsed === undefined) {
-        throw failure ?? new Error('rig list printed no JSON');
+        throw failure instanceof Error ? failure : new Error('rig list printed no JSON');
     }
     if (!Array.isArray(parsed)) {
         throw new Error('rig list did not print a JSON array');

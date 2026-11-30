@@ -41,7 +41,7 @@ export async function waitFor<T>(what: string, probe: () => T | Promise<T>, ok: 
     const shown = typeof last === 'string' ? last : JSON.stringify(last);
     assert.fail(
         `timed out waiting for ${what}; last value: ${shown?.slice(-600)}` +
-            (lastError ? `; last error: ${lastError instanceof Error ? lastError.message : String(lastError)}` : ''),
+            (lastError ? `; last error: ${lastError instanceof Error ? lastError.message : JSON.stringify(lastError)}` : ''),
     );
 }
 

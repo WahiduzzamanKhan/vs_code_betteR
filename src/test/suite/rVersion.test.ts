@@ -57,7 +57,7 @@ suite('betteR: R version (betteR.rVersion)', () => {
         assert.ok(session.kernel.spawnargs.includes(`startup.r_home=${rHome}`), session.kernel.spawnargs.join(' '));
         const reported = await waitFor('R_HOME in R', () => session.evaluate<string[]>('Sys.getenv("R_HOME")'), (v) => !!v);
         // R reports forward slashes on Windows.
-        assert.ok(sameRHome([reported].flat()[0], rHome!), `${reported} vs ${rHome}`);
+        assert.ok(sameRHome([reported].flat()[0], rHome!), `${String(reported)} vs ${rHome}`);
         const version = await session.rVersion;
         const seen = rLauncherCandidates(rHome!).map((f) => `${f}: ${fs.existsSync(f) ? 'exists' : 'missing'}`);
         assert.ok(version, `the status bar needs the version; detection saw R_HOME ${rHome}, ${seen.join(', ')}, direct: ${await rVersionOf(rHome!)}`);

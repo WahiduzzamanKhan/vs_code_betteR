@@ -17,9 +17,9 @@ function interceptRpc(
     session: Session,
     handler: (commId: string, method: string, send: () => Promise<unknown>) => Promise<unknown>,
 ): () => void {
-    const original = session.commRpc;
+    const original = session.commRpc.bind(session);
     session.commRpc = ((comm, method, params, timeoutMs) => {
-        const send = () => original.call(session, comm, method, params, timeoutMs);
+        const send = () => original(comm, method, params, timeoutMs);
         return typeof comm === 'object' ? handler(comm.id, method, send) : send();
     }) as Session['commRpc'];
     return () => {
