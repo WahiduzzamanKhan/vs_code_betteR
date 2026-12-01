@@ -1,6 +1,6 @@
 import * as assert from 'assert';
 import * as vscode from 'vscode';
-import { INSTALL_DOCS, installCommand, newestInMinorLine, offerInstall } from '../../install';
+import { INSTALL_DOCS, installCommand, isPrerelease, newestInMinorLine, offerInstall } from '../../install';
 import { stub } from './helpers';
 
 suite('betteR: installing the console', () => {
@@ -63,10 +63,28 @@ suite('betteR: installing the console', () => {
         assert.match(installCommand('win32', 'v0.2.3'), /\/releases\/download\/v0\.2\.3\/better-installer\.ps1 /);
         const tags = ['v0.3.0', 'v0.2.10', 'v0.2.9', 'v0.2.0', 'v0.1.7', 'v1.2.0', 'v0.2.11-rc.1', 'nightly'];
         assert.strictEqual(newestInMinorLine(tags, '0.2.0'), 'v0.2.10');
-        assert.strictEqual(newestInMinorLine(tags, '0.2.4-rc.1'), 'v0.2.10');
         assert.strictEqual(newestInMinorLine(tags, '0.3.1'), 'v0.3.0');
         assert.strictEqual(newestInMinorLine(tags, '0.4.0'), undefined);
         assert.strictEqual(newestInMinorLine(tags, 'dev'), undefined);
+    });
+
+    test('a released extension never installs a pre-release console', () => {
+        assert.strictEqual(isPrerelease('0.3.0'), false);
+        assert.strictEqual(isPrerelease('0.3.0-rc.1'), true);
+        assert.strictEqual(isPrerelease('v0.3.0-rc.1'), true);
+        assert.strictEqual(newestInMinorLine(['v0.3.0-rc.1', 'v0.3.0-rc.2'], '0.3.0'), undefined);
+        assert.strictEqual(newestInMinorLine(['v0.3.0-rc.1', 'v0.3.0', 'v0.3.1-rc.1'], '0.3.0'), 'v0.3.0');
+    });
+
+    test('a pre-release extension installs the newest console of its line, release candidates included', () => {
+        // No release in the line yet: the newest candidate.
+        assert.strictEqual(newestInMinorLine(['v0.2.0', 'v0.3.0-rc.1'], '0.3.0-rc.1'), 'v0.3.0-rc.1');
+        assert.strictEqual(newestInMinorLine(['v0.3.0-rc.2', 'v0.3.0-rc.10', 'v0.3.0-rc.1'], '0.3.0-rc.1'), 'v0.3.0-rc.10');
+        // A release beats its own candidates; a newer patch's candidate beats an older release.
+        assert.strictEqual(newestInMinorLine(['v0.3.0-rc.2', 'v0.3.0'], '0.3.0-rc.1'), 'v0.3.0');
+        assert.strictEqual(newestInMinorLine(['v0.3.0', 'v0.3.1-rc.1'], '0.3.0-rc.1'), 'v0.3.1-rc.1');
+        // Still only its own minor line.
+        assert.strictEqual(newestInMinorLine(['v0.2.9', 'v0.4.0-rc.1'], '0.3.0-rc.1'), undefined);
     });
 
     test('Install uses the release in the extension\'s minor line when there is one', async () => {

@@ -24,31 +24,62 @@ export function installCommand(platform: NodeJS.Platform = process.platform, tag
         : `curl --proto '=https' --tlsv1.2 -LsSf ${release}/better-installer.sh | sh`;
 }
 
+/** `X.Y.Z-…`: a pre-release such as `0.3.0-rc.1`, as opposed to a release (`0.3.0`). */
+export function isPrerelease(version: string): boolean {
+    return /^v?\d+\.\d+\.\d+-/.test(version);
+}
+
+/** Semantic-version order of two pre-release suffixes (`rc.2` > `rc.1`); `undefined` is a release, after all of them. */
+function comparePrerelease(a: string | undefined, b: string | undefined): number {
+    if (a === undefined || b === undefined) {
+        return a === b ? 0 : a === undefined ? 1 : -1;
+    }
+    const x = a.split('.');
+    const y = b.split('.');
+    for (let i = 0; i < Math.min(x.length, y.length); i++) {
+        const xn = /^\d+$/.test(x[i]);
+        const yn = /^\d+$/.test(y[i]);
+        const c = xn && yn ? Number(x[i]) - Number(y[i]) : xn !== yn ? (xn ? -1 : 1) : x[i] < y[i] ? -1 : x[i] > y[i] ? 1 : 0;
+        if (c !== 0) {
+            return c;
+        }
+    }
+    return x.length - y.length;
+}
+
 /**
  * The newest of `tags` (`v0.2.1`, ...) with the same major and minor version
  * as `extensionVersion`, or `undefined` if there is none. Consoles of one
  * minor line work with the extension (see compat.ts); the latest release
  * might be a newer line that this extension refuses.
+ *
+ * Pre-release tags (`v0.3.0-rc.1`) count only when the extension is itself a
+ * pre-release: a release candidate of the extension can install the matching
+ * console candidate, a released extension only ever installs released
+ * consoles. A release still beats its own candidates (`v0.3.0` > `v0.3.0-rc.2`).
  */
 export function newestInMinorLine(tags: readonly string[], extensionVersion: string): string | undefined {
     const line = parseVersion(extensionVersion);
-    let best: { tag: string; patch: number } | undefined;
+    const allowPrerelease = isPrerelease(extensionVersion);
+    let best: { tag: string; patch: number; pre: string | undefined } | undefined;
     for (const tag of tags) {
-        const m = /^v(\d+)\.(\d+)\.(\d+)$/.exec(tag);
-        if (!line || !m || Number(m[1]) !== line[0] || Number(m[2]) !== line[1]) {
+        const m = /^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(tag);
+        if (!line || !m || Number(m[1]) !== line[0] || Number(m[2]) !== line[1] || (m[4] !== undefined && !allowPrerelease)) {
             continue;
         }
         const patch = Number(m[3]);
-        if (!best || patch > best.patch) {
-            best = { tag, patch };
+        const pre = m[4];
+        if (!best || patch > best.patch || (patch === best.patch && comparePrerelease(pre, best.pre) > 0)) {
+            best = { tag, patch, pre };
         }
     }
     return best?.tag;
 }
 
 /**
- * The release to install for this extension: the newest stable console in the
- * extension's minor line. `undefined` (install the latest release) for a
+ * The release to install for this extension: the newest console in the
+ * extension's minor line, a pre-release only for a pre-release extension
+ * (`newestInMinorLine`). `undefined` (install the latest release) for a
  * development build, one with no such release, or if GitHub can't be reached.
  */
 export async function resolveInstallTag(): Promise<string | undefined> {
@@ -65,7 +96,8 @@ export async function resolveInstallTag(): Promise<string | undefined> {
             return undefined;
         }
         const releases = (await response.json()) as { tag_name?: string; draft?: boolean; prerelease?: boolean }[];
-        const tags = releases.filter((r) => !r.draft && !r.prerelease).map((r) => r.tag_name ?? '');
+        const allowPrerelease = isPrerelease(version);
+        const tags = releases.filter((r) => !r.draft && (allowPrerelease || !r.prerelease)).map((r) => r.tag_name ?? '');
         return newestInMinorLine(tags, version);
     } catch {
         return undefined;
