@@ -35,6 +35,14 @@ suite('Compatibility with the console', () => {
         }
     });
 
+    test('a console without `--set` (0.2.x) is refused', () => {
+        // The extension passes `--set` for `betteR.console.*` settings; 0.2.x exits on it.
+        for (const old of ['better 0.2.0', 'better 0.2.0-rc.1', 'better 0.1.7']) {
+            assert.ok(consoleVersionProblem(`${old}\n`, 'b'), `${old} accepted`);
+        }
+        assert.strictEqual(consoleVersionProblem('better 0.3.0-rc.1\n', 'b'), undefined);
+    });
+
     test('a failed `--version` is not cached', async function () {
         if (process.platform === 'win32') {
             this.skip();
