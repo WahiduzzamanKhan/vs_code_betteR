@@ -1,10 +1,44 @@
 import * as crypto from 'crypto';
 import * as net from 'net';
 import * as vscode from 'vscode';
+import type { CompletionItem } from 'vscode-languageclient/node';
 import { ProtocolProblem, protocolProblem } from './compat';
+import { listenLoopback } from './loopback';
+import type { PlotImage } from './plots';
 
 /** A message on the console channel (JSON lines over loopback TCP). */
 export type IdeMessage = { type: string; [key: string]: unknown };
+
+/** How the console reports a request that failed. */
+type ReplyError = { message?: string } | null;
+
+/**
+ * What the console sends. Its fields are as the console writes them, not
+ * checked: a console of another version may leave some out.
+ */
+export type ConsoleMessage =
+    | { type: 'dap_port'; port: number }
+    | { type: 'debug'; state: string; origin?: string }
+    | { type: 'complete' | 'signature'; id: number; text: string; offset: number }
+    | { type: 'resolve'; id: number; item: CompletionItem }
+    | { type: 'plot_open' | 'plot_update'; comm_id: string; pre_render?: PlotImage }
+    | { type: 'plot_close'; comm_id: string }
+    | { type: 'show_html_file'; params: { path: string; title: string; destination: string } }
+    | { type: 'show_url'; params: { url: string } }
+    | { type: 'show_help'; params: { content: string; kind: string } }
+    // Consoles before the `error` field just answer `found: false`.
+    | { type: 'help_topic_reply'; id: number; found?: boolean; error?: ReplyError }
+    | { type: 'comm_open'; comm_id: string; target?: string; data?: { title?: string } | null }
+    | { type: 'comm_event'; comm_id: string; method: string }
+    | { type: 'comm_closed' | 'comm_close'; comm_id: string }
+    | { type: 'variables_event'; method: string; params: unknown }
+    | { type: 'prompt_state'; params: { input_prompt: string; continuation_prompt: string } }
+    | { type: 'comm_rpc_reply'; id: number; result?: unknown; error?: ReplyError }
+    | { type: 'open_with_system'; params: { path: string } }
+    | { type: 'plot_render_reply'; id: number; result: PlotImage | null; error?: ReplyError };
+
+/** The console's answers to requests the extension sent (`Session.request`). */
+export type ReplyMessage = Extract<ConsoleMessage, { id: number; type: `${string}_reply` }>;
 
 type QueuedMessage = { message: IdeMessage; deadline?: number };
 
@@ -39,7 +73,7 @@ const HELLO_MAX_CHARS = 4096;
 export class IdeChannel implements vscode.Disposable {
     private socket: net.Socket | undefined;
     private readonly outbox: QueuedMessage[] = [];
-    private readonly messages = new vscode.EventEmitter<IdeMessage>();
+    private readonly messages = new vscode.EventEmitter<ConsoleMessage>();
     readonly onMessage = this.messages.event;
     private readonly incompatible = new vscode.EventEmitter<ProtocolProblem>();
     /** A console with the right token but another protocol. */
@@ -53,16 +87,11 @@ export class IdeChannel implements vscode.Disposable {
         readonly port: number,
     ) {}
 
-    static listen(): Promise<IdeChannel> {
-        return new Promise((resolve, reject) => {
-            const server = net.createServer();
-            server.once('error', reject);
-            server.listen(0, '127.0.0.1', () => {
-                const channel = new IdeChannel(server, (server.address() as net.AddressInfo).port);
-                server.on('connection', (socket) => channel.handshake(socket));
-                resolve(channel);
-            });
-        });
+    static async listen(): Promise<IdeChannel> {
+        const server = net.createServer();
+        const channel = new IdeChannel(server, await listenLoopback(server));
+        server.on('connection', (socket) => channel.handshake(socket));
+        return channel;
     }
 
     /** Waits for the connection's `hello`; only a matching token makes it the console. */

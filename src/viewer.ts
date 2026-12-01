@@ -1,6 +1,9 @@
-import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 import { FrameOrigins, iframeCsp } from './htmlServer';
+import { IframePanel, TOOLBAR_CSS, webviewNonce } from './webview';
+
+/** What the Viewer page posts. */
+type ViewerMessage = { type: 'ready' } | { type: 'browser' };
 
 /**
  * The "R Viewer" panel: live web content from the session, e.g. DT tables and
@@ -10,40 +13,32 @@ import { FrameOrigins, iframeCsp } from './htmlServer';
 export class ViewerPanel implements vscode.Disposable {
     url: string | undefined;
     title = 'R Viewer';
-    private panel: vscode.WebviewPanel | undefined;
     private readonly frames = new FrameOrigins();
+    private readonly panel = new IframePanel<ViewerMessage>({
+        viewType: 'betteR.viewer',
+        title: 'R Viewer',
+        html: () => this.html(),
+        onMessage: (msg) => {
+            if (msg.type === 'ready') {
+                this.post();
+            } else if (msg.type === 'browser' && this.url) {
+                void vscode.env.openExternal(vscode.Uri.parse(this.url));
+            }
+        },
+    });
 
     get isVisible(): boolean {
-        return !!this.panel?.visible;
+        return this.panel.isVisible;
     }
 
     show(url: string, title: string): void {
         this.url = url;
         this.title = title || 'R Viewer';
-        const rebuild = this.frames.add(url);
-        if (this.panel && rebuild) {
+        if (this.frames.add(url)) {
             // The page reloads under the new policy and reports ready again.
-            this.panel.webview.html = this.html();
+            this.panel.reload();
         }
-        if (!this.panel) {
-            this.panel = vscode.window.createWebviewPanel(
-                'betteR.viewer',
-                'R Viewer',
-                { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
-                { enableScripts: true, localResourceRoots: [], retainContextWhenHidden: true },
-            );
-            this.panel.webview.html = this.html();
-            this.panel.webview.onDidReceiveMessage((msg: { type: string }) => {
-                if (msg.type === 'ready') {
-                    this.post();
-                } else if (msg.type === 'browser' && this.url) {
-                    void vscode.env.openExternal(vscode.Uri.parse(this.url));
-                }
-            });
-            this.panel.onDidDispose(() => (this.panel = undefined));
-        } else if (!this.panel.visible) {
-            this.panel.reveal(undefined, true);
-        }
+        this.panel.show();
         this.post();
     }
 
@@ -52,28 +47,23 @@ export class ViewerPanel implements vscode.Disposable {
         if (!this.url) {
             return;
         }
-        if (!this.panel) {
-            this.show(this.url, this.title);
-        } else if (!this.panel.visible) {
-            this.panel.reveal(undefined, true);
+        if (!this.panel.show()) {
+            // A new page: give it what to show.
+            this.post();
         }
     }
 
     private post(): void {
-        void this.panel?.webview.postMessage({ type: 'show', url: this.url, title: this.title });
+        this.panel.post({ type: 'show', url: this.url, title: this.title });
     }
 
     private html(): string {
-        const nonce = crypto.randomBytes(16).toString('base64');
+        const nonce = webviewNonce();
         return `<!DOCTYPE html>
 <html><head><meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="${iframeCsp(nonce, this.frames)}">
 <style>
-  html, body { height: 100%; margin: 0; overflow: hidden; color: var(--vscode-foreground); font-family: var(--vscode-font-family); }
-  body { display: flex; flex-direction: column; }
-  .bar { display: flex; gap: 4px; align-items: center; padding: 4px 6px; border-bottom: 1px solid var(--vscode-panel-border); }
-  button { background: none; color: inherit; border: 1px solid transparent; border-radius: 3px; padding: 2px 8px; cursor: pointer; }
-  button:hover { background: var(--vscode-toolbar-hoverBackground); }
+  ${TOOLBAR_CSS}
   #title { flex: 1; opacity: .8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   iframe { flex: 1; border: 0; width: 100%; background: white; }
 </style></head>
@@ -101,6 +91,6 @@ export class ViewerPanel implements vscode.Disposable {
     }
 
     dispose(): void {
-        this.panel?.dispose();
+        this.panel.dispose();
     }
 }

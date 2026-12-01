@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { listenLoopback } from './loopback';
 
 const MIME: Record<string, string> = {
     '.html': 'text/html; charset=utf-8',
@@ -39,16 +40,11 @@ export class HtmlServer implements vscode.Disposable {
         readonly port: number,
     ) {}
 
-    static start(): Promise<HtmlServer> {
-        return new Promise((resolve, reject) => {
-            const server = http.createServer();
-            server.once('error', reject);
-            server.listen(0, '127.0.0.1', () => {
-                const html = new HtmlServer(server, (server.address() as { port: number }).port);
-                server.on('request', (req, res) => html.serve(req, res));
-                resolve(html);
-            });
-        });
+    static async start(): Promise<HtmlServer> {
+        const server = http.createServer();
+        const html = new HtmlServer(server, await listenLoopback(server));
+        server.on('request', (req, res) => html.serve(req, res));
+        return html;
     }
 
     /**
@@ -210,64 +206,59 @@ export class NavProxy implements vscode.Disposable {
         readonly port: number,
     ) {}
 
-    static start(target: string, head: () => string = () => ''): Promise<NavProxy> {
+    static async start(target: string, head: () => string = () => ''): Promise<NavProxy> {
         const origin = new URL(target);
-        return new Promise((resolve, reject) => {
-            const server = http.createServer((req, res) => {
-                // A page the frame is loading, as opposed to a stylesheet or image on it.
-                const isPage = ['iframe', 'document'].includes(String(req.headers['sec-fetch-dest']));
-                const failed = (status: number, message: string) => {
-                    if (res.headersSent) {
-                        res.destroy();
-                    } else if (isPage) {
-                        // ark answers failures with an empty page that reports nothing: show one that does.
-                        res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-                        res.end(errorPage(message, head()) + NAV_SCRIPT);
-                    } else {
-                        res.writeHead(status).end();
+        const server = http.createServer((req, res) => {
+            // A page the frame is loading, as opposed to a stylesheet or image on it.
+            const isPage = ['iframe', 'document'].includes(String(req.headers['sec-fetch-dest']));
+            const failed = (status: number, message: string) => {
+                if (res.headersSent) {
+                    res.destroy();
+                } else if (isPage) {
+                    // ark answers failures with an empty page that reports nothing: show one that does.
+                    res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+                    res.end(errorPage(message, head()) + NAV_SCRIPT);
+                } else {
+                    res.writeHead(status).end();
+                }
+            };
+            const upstream = http.request(
+                { host: origin.hostname, port: origin.port, path: req.url, method: req.method, headers: { ...req.headers, host: origin.host } },
+                (up) => {
+                    // An upstream that dies mid-body would leave the frame waiting forever.
+                    up.on('close', () => {
+                        if (!up.complete) {
+                            res.destroy();
+                        }
+                    });
+                    const status = up.statusCode ?? 502;
+                    const isHtml = /text\/html/i.test(String(up.headers['content-type'] ?? ''));
+                    if (!isHtml && status >= 400 && isPage) {
+                        up.resume();
+                        failed(status, `The help server answered ${status}.`);
+                        return;
                     }
-                };
-                const upstream = http.request(
-                    { host: origin.hostname, port: origin.port, path: req.url, method: req.method, headers: { ...req.headers, host: origin.host } },
-                    (up) => {
-                        // An upstream that dies mid-body would leave the frame waiting forever.
-                        up.on('close', () => {
-                            if (!up.complete) {
-                                res.destroy();
-                            }
-                        });
-                        const status = up.statusCode ?? 502;
-                        const isHtml = /text\/html/i.test(String(up.headers['content-type'] ?? ''));
-                        if (!isHtml && status >= 400 && isPage) {
-                            up.resume();
-                            failed(status, `The help server answered ${status}.`);
-                            return;
-                        }
-                        if (!isHtml) {
-                            res.writeHead(status, up.headers);
-                            up.pipe(res);
-                            return;
-                        }
-                        const chunks: Buffer[] = [];
-                        up.on('data', (c: Buffer) => chunks.push(c));
-                        up.on('end', () => {
-                            const headers = { ...up.headers };
-                            delete headers['content-length'];
-                            delete headers['content-encoding'];
-                            res.writeHead(up.statusCode ?? 200, headers);
-                            res.end(injectHead(Buffer.concat(chunks).toString('utf8'), head()) + NAV_SCRIPT);
-                        });
-                    },
-                );
-                upstream.on('error', () => failed(502, "Couldn't reach the help server."));
-                res.on('close', () => upstream.destroy());
-                req.pipe(upstream);
-            });
-            server.once('error', reject);
-            server.listen(0, '127.0.0.1', () =>
-                resolve(new NavProxy(server, origin, (server.address() as { port: number }).port)),
+                    if (!isHtml) {
+                        res.writeHead(status, up.headers);
+                        up.pipe(res);
+                        return;
+                    }
+                    const chunks: Buffer[] = [];
+                    up.on('data', (c: Buffer) => chunks.push(c));
+                    up.on('end', () => {
+                        const headers = { ...up.headers };
+                        delete headers['content-length'];
+                        delete headers['content-encoding'];
+                        res.writeHead(up.statusCode ?? 200, headers);
+                        res.end(injectHead(Buffer.concat(chunks).toString('utf8'), head()) + NAV_SCRIPT);
+                    });
+                },
             );
+            upstream.on('error', () => failed(502, "Couldn't reach the help server."));
+            res.on('close', () => upstream.destroy());
+            req.pipe(upstream);
         });
+        return new NavProxy(server, origin, await listenLoopback(server));
     }
 
     /** The target server's own address for a URL the relay (or its external form) serves. */

@@ -1,6 +1,6 @@
-import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 import { externalUrl, FrameOrigins, iframeCsp, NavProxy } from './htmlServer';
+import { IframePanel, TOOLBAR_CSS, webviewNonce } from './webview';
 
 /** VS Code theme variables the help page uses; the panel reads their current values. */
 const THEME_VARS = [
@@ -33,6 +33,14 @@ export interface HelpTheme {
     vars: Record<string, string>;
     dark: boolean;
 }
+
+/** What the Help page posts. */
+type HelpMessage =
+    | { type: 'ready' | 'back' | 'forward' | 'paste' | 'browser' }
+    | { type: 'theme'; theme: HelpTheme }
+    | { type: 'nav'; url: string; title?: string }
+    | { type: 'copy'; text?: string }
+    | { type: 'open'; url?: string };
 
 /**
  * Restyles R's help pages (R.css: white, black, greys) with the theme's
@@ -343,8 +351,13 @@ export class HelpPanel implements vscode.Disposable {
     private proxy: NavProxy | undefined;
     /** Keeps `show` calls one at a time, so two of them can't each start a relay. */
     private showing: Promise<unknown> = Promise.resolve();
-    private panel: vscode.WebviewPanel | undefined;
     private readonly frames = new FrameOrigins();
+    private readonly panel = new IframePanel<HelpMessage>({
+        viewType: 'betteR.help',
+        title: 'R Help',
+        html: () => this.html(),
+        onMessage: (msg) => this.onMessage(msg),
+    });
     /** The page Back/Forward is going to, so its report isn't a new entry. */
     private traversingTo: string | undefined;
 
@@ -353,7 +366,7 @@ export class HelpPanel implements vscode.Disposable {
     }
 
     get isVisible(): boolean {
-        return !!this.panel?.visible;
+        return this.panel.isVisible;
     }
 
     /** Shows a help URL from ark (on its local help server). */
@@ -371,12 +384,12 @@ export class HelpPanel implements vscode.Disposable {
         }
         const mapped = await externalUrl(this.proxy.map(url));
         this.push(mapped);
-        if (this.frames.add(mapped) && this.panel) {
+        if (this.frames.add(mapped)) {
             // The page reloads under the new policy and reports ready again.
-            this.panel.webview.html = this.html();
+            this.panel.reload();
         }
         // A new panel loads the page once it reports ready (after its theme).
-        if (this.open()) {
+        if (this.panel.show()) {
             this.post(true);
         }
     }
@@ -421,67 +434,49 @@ export class HelpPanel implements vscode.Disposable {
         this.post(false);
     }
 
-    /** Shows the panel; returns false if it had to be created. */
-    private open(): boolean {
-        if (this.panel) {
-            if (!this.panel.visible) {
-                this.panel.reveal(undefined, true);
-            }
-            return true;
-        }
-        this.panel = vscode.window.createWebviewPanel(
-            'betteR.help',
-            'R Help',
-            { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
-            { enableScripts: true, localResourceRoots: [], retainContextWhenHidden: true },
-        );
-        this.panel.webview.html = this.html();
-        this.panel.webview.onDidReceiveMessage((msg: { type: string; url?: string; title?: string; text?: string; theme?: HelpTheme }) => {
-            switch (msg.type) {
-                case 'theme':
-                    this.theme = msg.theme;
-                    break;
-                case 'ready':
-                    this.post(true);
-                    break;
-                case 'nav':
-                    this.onNavigated(msg.url!, msg.title ?? '');
-                    break;
-                case 'back':
-                    this.back();
-                    break;
-                case 'forward':
-                    this.forward();
-                    break;
-                case 'copy':
-                    void vscode.env.clipboard.writeText(msg.text ?? '');
-                    break;
-                case 'paste':
-                    void vscode.env.clipboard.readText().then((text) => this.panel?.webview.postMessage({ type: 'paste', text }));
-                    break;
-                case 'browser': {
-                    // The page's own address on ark's server: the relay's injected script is for the panel.
-                    const upstream = this.current && this.proxy?.unmap(this.current);
-                    if (upstream) {
-                        void vscode.env.openExternal(vscode.Uri.parse(upstream));
-                    }
-                    break;
+    private onMessage(msg: HelpMessage): void {
+        switch (msg.type) {
+            case 'theme':
+                this.theme = msg.theme;
+                break;
+            case 'ready':
+                this.post(true);
+                break;
+            case 'nav':
+                this.onNavigated(msg.url, msg.title ?? '');
+                break;
+            case 'back':
+                this.back();
+                break;
+            case 'forward':
+                this.forward();
+                break;
+            case 'copy':
+                void vscode.env.clipboard.writeText(msg.text ?? '');
+                break;
+            case 'paste':
+                void vscode.env.clipboard.readText().then((text) => this.panel.post({ type: 'paste', text }));
+                break;
+            case 'browser': {
+                // The page's own address on ark's server: the relay's injected script is for the panel.
+                const upstream = this.current && this.proxy?.unmap(this.current);
+                if (upstream) {
+                    void vscode.env.openExternal(vscode.Uri.parse(upstream));
                 }
-                case 'open':
-                    // Links the frame's CSP won't load: web pages and mail addresses only.
-                    if (msg.url && /^(https?|mailto):/i.test(msg.url)) {
-                        void vscode.env.openExternal(vscode.Uri.parse(msg.url));
-                    }
-                    break;
+                break;
             }
-        });
-        this.panel.onDidDispose(() => (this.panel = undefined));
-        return false;
+            case 'open':
+                // Links the frame's CSP won't load: web pages and mail addresses only.
+                if (msg.url && /^(https?|mailto):/i.test(msg.url)) {
+                    void vscode.env.openExternal(vscode.Uri.parse(msg.url));
+                }
+                break;
+        }
     }
 
     /** Updates the toolbar; with `load`, also points the iframe at the current page. */
     private post(load: boolean): void {
-        void this.panel?.webview.postMessage({
+        this.panel.post({
             type: 'state',
             url: load ? this.current : undefined,
             title: this.title,
@@ -491,17 +486,12 @@ export class HelpPanel implements vscode.Disposable {
     }
 
     private html(): string {
-        const nonce = crypto.randomBytes(16).toString('base64');
+        const nonce = webviewNonce();
         return `<!DOCTYPE html>
 <html><head><meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="${iframeCsp(nonce, this.frames)}">
 <style>
-  html, body { height: 100%; margin: 0; overflow: hidden; color: var(--vscode-foreground); font-family: var(--vscode-font-family); }
-  body { display: flex; flex-direction: column; }
-  .bar { display: flex; gap: 4px; align-items: center; padding: 4px 6px; border-bottom: 1px solid var(--vscode-panel-border); }
-  button { background: none; color: inherit; border: 1px solid transparent; border-radius: 3px; padding: 2px 8px; cursor: pointer; }
-  button:hover:not(:disabled) { background: var(--vscode-toolbar-hoverBackground); }
-  button:disabled { opacity: .4; cursor: default; }
+  ${TOOLBAR_CSS}
   #title { flex: 1; opacity: .8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .page { flex: 1; display: flex; position: relative; min-height: 0; }
   iframe { flex: 1; border: 0; width: 100%; background: var(--vscode-editor-background); }
@@ -648,7 +638,7 @@ export class HelpPanel implements vscode.Disposable {
     }
 
     dispose(): void {
-        this.panel?.dispose();
+        this.panel.dispose();
         this.proxy?.dispose();
     }
 }

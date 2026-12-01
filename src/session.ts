@@ -5,12 +5,28 @@ import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { LanguageClient, LanguageClientOptions, Range as LspRange, ServerOptions, State } from 'vscode-languageclient/node';
+import {
+    CompletionItem,
+    CompletionRequest,
+    CompletionResolveRequest,
+    DidChangeTextDocumentNotification,
+    DidOpenTextDocumentNotification,
+    LanguageClient,
+    LanguageClientOptions,
+    Position as LspPosition,
+    Range as LspRange,
+    RequestType,
+    ServerOptions,
+    SignatureHelpRequest,
+    State,
+    VersionedTextDocumentIdentifier,
+} from 'vscode-languageclient/node';
 import { executableName, existingFile, findInstalled, findOnPath } from './binary';
 import { failureReasonIn } from './arkLog';
 import { ConsoleNeeded, SettingProblem, checkConsoleVersion } from './compat';
-import { ConsoleSettingValues, consoleArgs, kernelArgs as kernelSetArgs, userConsoleSettings } from './consoleSettings';
-import { IdeChannel, IdeMessage } from './ide';
+import { ConsoleSettingValues, consoleArgs, kernelArgs, userConsoleSettings } from './consoleSettings';
+import { ConsoleMessage, IdeChannel, IdeMessage, ReplyMessage } from './ide';
+import { listenLoopback } from './loopback';
 import { offerInstall } from './install';
 import { DataExplorers } from './dataExplorer';
 import { HelpPanel } from './help';
@@ -39,16 +55,14 @@ function rVariables(env: NodeJS.ProcessEnv | undefined): Record<string, string> 
 export async function freePorts(count: number): Promise<number[]> {
     const servers: net.Server[] = [];
     try {
+        const ports: number[] = [];
         for (let i = 0; i < count; i++) {
             const server = net.createServer();
             server.unref();
             servers.push(server);
-            await new Promise<void>((resolve, reject) => {
-                server.once('error', reject);
-                server.listen(0, '127.0.0.1', resolve);
-            });
+            ports.push(await listenLoopback(server));
         }
-        return servers.map((s) => (s.address() as net.AddressInfo).port);
+        return ports;
     } finally {
         await Promise.all(servers.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
     }
@@ -114,6 +128,16 @@ export function trackConsoleFocus(): vscode.Disposable {
     update(vscode.window.activeTerminal);
     return vscode.window.onDidChangeActiveTerminal(update);
 }
+
+/** A position in a document at a given version (the params of ark's Positron requests). */
+type VersionedPositionParams = { textDocument: VersionedTextDocumentIdentifier; position: LspPosition };
+
+/** ark's own LSP requests (Positron's), on top of the standard ones. */
+const HelpTopicRequest = new RequestType<VersionedPositionParams, { topic: string } | null, void>('positron/textDocument/helpTopic');
+const StatementRangeRequest = new RequestType<VersionedPositionParams, { kind: string; range?: LspRange } | null, void>(
+    'positron/textDocument/statementRange',
+);
+const VirtualDocumentRequest = new RequestType<{ path: string }, string, void>('ark/internal/virtualDocument');
 
 /** Console input is mirrored into this LSP document for completion. */
 const CONSOLE_DOC_URI = 'untitled:better-console';
@@ -185,7 +209,7 @@ const STDERR_TAIL_CHARS = 4000;
 const REQUEST_GRACE_MS = 3_000;
 
 /** A request sent to the console, waiting for its reply. */
-type Pending<T> = { resolve: (result: T) => void; reject: (e: Error) => void };
+type Pending = { replyType: ReplyMessage['type']; settle: (reply: ReplyMessage) => void; reject: (e: Error) => void };
 
 /**
  * One ark kernel shared by every view: the extension owns the process and its
@@ -207,17 +231,14 @@ export class Session implements vscode.Disposable {
     readonly viewer = new ViewerPanel();
     readonly help = new HelpPanel();
     readonly dataExplorers: DataExplorers;
-    private nextHelpId = 1;
-    private readonly pendingHelp = new Map<number, Pending<boolean>>();
-    private nextRenderId = 1;
+    private nextRequestId = 1;
+    /** Requests sent to the console, by id, until they are answered, time out or the session ends. */
+    private readonly pending = new Map<number, Pending>();
     private readonly killOnHostExit = () => {
         if (this.isRunning) {
             this.kernel.kill('SIGKILL');
         }
     };
-    private readonly pendingRenders = new Map<number, Pending<PlotImage>>();
-    private nextRpcId = 1;
-    private readonly pendingRpcs = new Map<number, Pending<unknown>>();
     private readonly variablesEvents = new vscode.EventEmitter<{ method: string; params: unknown }>();
     /** ark's variables comm: `refresh` (full list) or `update` (diff) after each execution. */
     readonly onVariablesEvent = this.variablesEvents.event;
@@ -329,7 +350,7 @@ export class Session implements vscode.Disposable {
         if (arkOverride && !existingFile(arkOverride)) {
             throw new SettingProblem(`betteR.arkPath points to ${arkOverride}, which doesn't exist.`, 'arkPath');
         }
-        const [kernelCommand, kernelArgs] = arkOverride ? [arkOverride, []] : [consolePath, ['--kernel']];
+        const [kernelCommand, modeArgs] = arkOverride ? [arkOverride, []] : [consolePath, ['--kernel']];
         // Installed separately, so it may be from an older release.
         await checkConsoleVersion(consolePath, (line) => output.info(line));
 
@@ -369,18 +390,20 @@ export class Session implements vscode.Disposable {
             }
             const env = selection ? rEnvironment(selection.rHome) : undefined;
             // The kernel's half of the `betteR.console.*` settings (startup.r_home).
-            const kernelSettings = kernelSetArgs(settings, Boolean(arkOverride));
+            const kernelSettings = kernelArgs(settings, Boolean(arkOverride));
             if (selection) {
                 output.info(`R: ${selection.name ?? selection.rHome}${selection.version ? ` (${selection.version})` : ''}, R_HOME=${selection.rHome}`);
             }
-            output.info(`Starting R kernel: ${[kernelCommand, ...kernelArgs, ...kernelSettings].join(' ')}`);
+            output.info(`Starting R kernel: ${[kernelCommand, ...modeArgs, ...kernelSettings].join(' ')}`);
             output.info(`Connection file: ${connectionFile}`);
             const kernel = cp.spawn(
                 kernelCommand,
                 // `--set` last: `--kernel` has to come first, and the tests find
-                // kernels by `--kernel --connection_file` (runTest.ts).
+                // kernels by `--kernel --connection_file` (runTest.ts). The
+                // underscore spelling is ark's, which a separate ark build
+                // (`betteR.arkPath`) only understands.
                 [
-                    ...kernelArgs,
+                    ...modeArgs,
                     '--connection_file',
                     connectionFile,
                     '--session-mode',
@@ -482,10 +505,10 @@ export class Session implements vscode.Disposable {
         task.catch((err) => this.output.error(`${what} failed: ${(err as Error)?.message ?? err}`));
     }
 
-    private onIdeMessage(msg: IdeMessage): void {
+    private onIdeMessage(msg: ConsoleMessage): void {
         switch (msg.type) {
             case 'dap_port':
-                this.dapPort = msg.port as number;
+                this.dapPort = msg.port;
                 this.syncDebugSession();
                 break;
             case 'debug':
@@ -494,93 +517,70 @@ export class Session implements vscode.Disposable {
                 this.syncDebugSession();
                 break;
             case 'complete':
-                void this.completeForConsole(msg.id as number, msg.text as string, msg.offset as number);
+                void this.completeForConsole(msg.id, msg.text, msg.offset);
                 break;
             case 'signature':
-                void this.signatureForConsole(msg.id as number, msg.text as string, msg.offset as number);
+                void this.signatureForConsole(msg.id, msg.text, msg.offset);
                 break;
             case 'resolve':
-                void this.resolveForConsole(msg.id as number, msg.item);
+                void this.resolveForConsole(msg.id, msg.item);
                 break;
             case 'plot_open':
-                this.plots.onOpen(msg.comm_id as string, msg.pre_render as PlotImage | undefined);
+                this.plots.onOpen(msg.comm_id, msg.pre_render);
                 break;
             case 'plot_update':
-                this.plots.onUpdate(msg.comm_id as string, msg.pre_render as PlotImage | undefined);
+                this.plots.onUpdate(msg.comm_id, msg.pre_render);
                 break;
             case 'plot_close':
-                this.plots.onClose(msg.comm_id as string);
+                this.plots.onClose(msg.comm_id);
                 break;
             case 'show_html_file':
-                this.logFailure('Showing HTML', this.showHtmlFile(msg.params as { path: string; title: string; destination: string }));
+                this.logFailure('Showing HTML', this.showHtmlFile(msg.params));
                 break;
             case 'show_url':
-                this.logFailure('Showing URL', this.showUrl((msg.params as { url: string }).url));
+                this.logFailure('Showing URL', this.showUrl(msg.params.url));
                 break;
-            case 'show_help': {
-                const params = msg.params as { content: string; kind: string };
-                if (params.kind === 'url') {
-                    this.logFailure('Showing help', this.help.show(params.content));
+            case 'show_help':
+                if (msg.params.kind === 'url') {
+                    this.logFailure('Showing help', this.help.show(msg.params.content));
                 }
                 break;
-            }
-            case 'help_topic_reply': {
-                // Consoles before the `error` field just answer `found: false`.
-                const error = msg.error as { message?: string } | null | undefined;
-                if (error) {
-                    this.output.warn(`Help lookup failed: ${error.message ?? 'unknown error'}`);
+            case 'help_topic_reply':
+            case 'comm_rpc_reply':
+            case 'plot_render_reply': {
+                const pending = this.pending.get(msg.id);
+                if (pending?.replyType === msg.type) {
+                    pending.settle(msg);
                 }
-                this.pendingHelp.get(msg.id as number)?.resolve(msg.found === true);
                 break;
             }
             // Only data explorers are forwarded; protocol-1 consoles still name
             // the target, a later console may leave it out.
             case 'comm_open':
                 if (msg.target === undefined || msg.target === 'positron.dataExplorer') {
-                    const data = msg.data as { title?: string } | null;
-                    this.dataExplorers.open(msg.comm_id as string, data?.title || 'Data');
+                    this.dataExplorers.open(msg.comm_id, msg.data?.title || 'Data');
                 }
                 break;
             case 'comm_event':
-                this.dataExplorers.onEvent(msg.comm_id as string, msg.method as string);
+                this.dataExplorers.onEvent(msg.comm_id, msg.method);
                 break;
             // Protocol-1 consoles send `comm_closed`; `comm_close` (the verb the
             // extension uses, and plots use both ways) is accepted for a later one.
             case 'comm_closed':
             case 'comm_close':
-                this.dataExplorers.onClosed(msg.comm_id as string);
+                this.dataExplorers.onClosed(msg.comm_id);
                 break;
             case 'variables_event':
-                this.variablesEvents.fire({ method: msg.method as string, params: msg.params });
+                this.variablesEvents.fire({ method: msg.method, params: msg.params });
                 break;
             case 'prompt_state':
-                this.promptStates.fire(msg.params as { input_prompt: string; continuation_prompt: string });
+                this.promptStates.fire(msg.params);
                 break;
-            case 'comm_rpc_reply': {
-                const pending = this.pendingRpcs.get(msg.id as number);
-                const error = msg.error as { message?: string } | null | undefined;
-                if (error) {
-                    pending?.reject(new Error(error.message ?? 'R request failed'));
-                } else {
-                    pending?.resolve(msg.result);
-                }
-                break;
-            }
             case 'open_with_system': {
                 // In a remote window the path is on the remote host: `openExternal`
                 // would hand it to the local OS, where it doesn't exist.
-                const uri = vscode.Uri.file((msg.params as { path: string }).path);
+                const uri = vscode.Uri.file(msg.params.path);
                 void (vscode.env.remoteName ? vscode.commands.executeCommand('vscode.open', uri) : vscode.env.openExternal(uri));
-                break;
-            }
-            case 'plot_render_reply': {
-                const pending = this.pendingRenders.get(msg.id as number);
-                const result = msg.result as PlotImage | null;
-                if (result?.data) {
-                    pending?.resolve(result);
-                } else {
-                    pending?.reject(new Error((msg.error as { message?: string } | null)?.message ?? 'Plot render failed'));
-                }
                 break;
             }
         }
@@ -616,7 +616,7 @@ export class Session implements vscode.Disposable {
      * undefined if there's no help for it.
      */
     async helpAt(doc: vscode.TextDocument, position: vscode.Position): Promise<string | undefined> {
-        const result = await this.client.sendRequest<{ topic: string } | null>('positron/textDocument/helpTopic', {
+        const result = await this.client.sendRequest(HelpTopicRequest, {
             textDocument: { uri: doc.uri.toString(), version: doc.version },
             position: { line: position.line, character: position.character },
         });
@@ -624,8 +624,18 @@ export class Session implements vscode.Disposable {
         if (!topic) {
             return undefined;
         }
-        const id = this.nextHelpId++;
-        const found = await this.request(this.pendingHelp, { type: 'help_topic', id, topic }, 10_000, () => new Error()).catch(() => false);
+        const found = await this.request(
+            { type: 'help_topic', topic },
+            'help_topic_reply',
+            10_000,
+            () => new Error(),
+            (reply) => {
+                if (reply.error) {
+                    this.output.warn(`Help lookup failed: ${reply.error.message ?? 'unknown error'}`);
+                }
+                return reply.found === true;
+            },
+        ).catch(() => false);
         return found ? topic : undefined;
     }
 
@@ -647,21 +657,25 @@ export class Session implements vscode.Disposable {
                 );
             }
         }
-        const id = this.nextRenderId++;
         const message = {
             type: 'plot_render',
-            id,
             comm_id: commId,
             size: { width: size.width, height: size.height },
             pixel_ratio: pixelRatio,
             format,
         };
-        return this.request(this.pendingRenders, message, 15_000, () => new Error('Plot render timed out'));
+        return this.request(message, 'plot_render_reply', 15_000, () => new Error('Plot render timed out'), (reply) => {
+            if (!reply.result?.data) {
+                throw new Error(reply.error?.message ?? 'Plot render failed');
+            }
+            return reply.result;
+        });
     }
 
     /**
-     * Sends `message`, a request whose reply settles `pending.get(message.id)`,
-     * so that one reported as failed never runs later. It goes with a deadline
+     * Sends `message` as a request with a fresh `id`, and settles with
+     * `result` of the console's `replyType` answer with that id (or with what
+     * `result` throws), so that one reported as failed never runs later. It goes with a deadline
      * `timeoutMs` away, which the console honours (from 0.3.0; older ones
      * ignore it): it drops a request it couldn't hand to R in time, unrun, and
      * answers with an error saying so. At the deadline, a request still queued
@@ -669,26 +683,35 @@ export class Session implements vscode.Disposable {
      * One the console has is given `REQUEST_GRACE_MS` more for that answer;
      * after that it fails with `timedOut(false)`, as one that may still run.
      */
-    private request<T>(
-        pending: Map<number, Pending<T>>,
-        message: IdeMessage & { id: number },
+    private request<K extends ReplyMessage['type'], T>(
+        message: IdeMessage,
+        replyType: K,
         timeoutMs: number,
         timedOut: (neverSent: boolean) => Error,
+        result: (reply: Extract<ReplyMessage, { type: K }>) => T,
     ): Promise<T> {
-        const id = message.id;
+        const id = this.nextRequestId++;
         return new Promise<T>((resolve, reject) => {
             let timer: NodeJS.Timeout | undefined;
-            const settle = () => (clearTimeout(timer), pending.delete(id));
-            pending.set(id, {
-                resolve: (result) => (settle(), resolve(result)),
-                reject: (err) => (settle(), reject(err)),
+            const done = () => (clearTimeout(timer), this.pending.delete(id));
+            this.pending.set(id, {
+                replyType,
+                settle: (reply) => {
+                    done();
+                    try {
+                        resolve(result(reply as Extract<ReplyMessage, { type: K }>));
+                    } catch (err) {
+                        reject(err instanceof Error ? err : new Error(String(err)));
+                    }
+                },
+                reject: (err) => (done(), reject(err)),
             });
-            const sent = this.ide.send(message, Date.now() + timeoutMs);
+            const sent = this.ide.send({ ...message, id }, Date.now() + timeoutMs);
             timer = setTimeout(() => {
                 if (sent.withdraw()) {
-                    pending.get(id)?.reject(timedOut(true));
+                    this.pending.get(id)?.reject(timedOut(true));
                 } else {
-                    timer = setTimeout(() => pending.get(id)?.reject(timedOut(false)), REQUEST_GRACE_MS);
+                    timer = setTimeout(() => this.pending.get(id)?.reject(timedOut(false)), REQUEST_GRACE_MS);
                 }
             }, timeoutMs);
         });
@@ -705,13 +728,22 @@ export class Session implements vscode.Disposable {
         params?: object,
         timeoutMs = 15_000,
     ): Promise<T> {
-        const id = this.nextRpcId++;
         const target = typeof comm === 'string' ? { comm } : { comm_id: comm.id };
-        return this.request(this.pendingRpcs, { type: 'comm_rpc', id, ...target, method, params }, timeoutMs, (neverSent) =>
-            neverSent
-                ? new Error(`The R console isn't open, so \`${method}\` was not run`)
-                : new Error(`R did not answer \`${method}\` in time (busy?). It may still run when R is idle.`),
-        ) as Promise<T>;
+        return this.request(
+            { type: 'comm_rpc', ...target, method, params },
+            'comm_rpc_reply',
+            timeoutMs,
+            (neverSent) =>
+                neverSent
+                    ? new Error(`The R console isn't open, so \`${method}\` was not run`)
+                    : new Error(`R did not answer \`${method}\` in time (busy?). It may still run when R is idle.`),
+            (reply) => {
+                if (reply.error) {
+                    throw new Error(reply.error.message ?? 'R request failed');
+                }
+                return reply.result as T;
+            },
+        );
     }
 
     /** Evaluates R code silently in the global env (no console echo) and returns its value as JSON. */
@@ -779,7 +811,7 @@ export class Session implements vscode.Disposable {
         this.consoleDocVersion += 1;
         if (this.consoleDocVersion === 1) {
             try {
-                await this.client.sendNotification('textDocument/didOpen', {
+                await this.client.sendNotification(DidOpenTextDocumentNotification.type, {
                     textDocument: { uri: CONSOLE_DOC_URI, languageId: 'r', version: 1, text },
                 });
             } catch (err) {
@@ -788,7 +820,7 @@ export class Session implements vscode.Disposable {
                 throw err;
             }
         } else {
-            await this.client.sendNotification('textDocument/didChange', {
+            await this.client.sendNotification(DidChangeTextDocumentNotification.type, {
                 textDocument: { uri: CONSOLE_DOC_URI, version: this.consoleDocVersion },
                 contentChanges: [{ text }],
             });
@@ -802,7 +834,7 @@ export class Session implements vscode.Disposable {
         let error: string | undefined;
         try {
             const position = await this.syncConsoleDoc(text, offset);
-            items = (await this.client.sendRequest('textDocument/completion', { textDocument: { uri: CONSOLE_DOC_URI }, position })) ?? [];
+            items = (await this.client.sendRequest(CompletionRequest.type, { textDocument: { uri: CONSOLE_DOC_URI }, position })) ?? [];
         } catch (err) {
             this.output.warn(`Console completion failed: ${String(err)}`);
             error = String(err);
@@ -812,11 +844,11 @@ export class Session implements vscode.Disposable {
     }
 
     /** Help for the completion the console has selected (`completionItem/resolve`), shown beside its menu. */
-    private async resolveForConsole(id: number, item: unknown): Promise<void> {
+    private async resolveForConsole(id: number, item: CompletionItem): Promise<void> {
         let resolved = item;
         let error: string | undefined;
         try {
-            resolved = (await this.client.sendRequest('completionItem/resolve', item)) ?? item;
+            resolved = (await this.client.sendRequest(CompletionResolveRequest.type, item)) ?? item;
         } catch (err) {
             this.output.warn(`Console completion help failed: ${String(err)}`);
             error = String(err);
@@ -830,7 +862,7 @@ export class Session implements vscode.Disposable {
         let error: string | undefined;
         try {
             const position = await this.syncConsoleDoc(text, offset);
-            help = (await this.client.sendRequest('textDocument/signatureHelp', { textDocument: { uri: CONSOLE_DOC_URI }, position })) ?? null;
+            help = (await this.client.sendRequest(SignatureHelpRequest.type, { textDocument: { uri: CONSOLE_DOC_URI }, position })) ?? null;
         } catch (err) {
             this.output.warn(`Console signature help failed: ${String(err)}`);
             error = String(err);
@@ -900,13 +932,10 @@ export class Session implements vscode.Disposable {
 
     private async statementRange(doc: vscode.TextDocument, position: vscode.Position): Promise<vscode.Range | undefined> {
         try {
-            const result = await this.client.sendRequest<{ kind: string; range?: LspRange }>(
-                'positron/textDocument/statementRange',
-                {
-                    textDocument: { uri: doc.uri.toString(), version: doc.version },
-                    position: { line: position.line, character: position.character },
-                },
-            );
+            const result = await this.client.sendRequest(StatementRangeRequest, {
+                textDocument: { uri: doc.uri.toString(), version: doc.version },
+                position: { line: position.line, character: position.character },
+            });
             if (result?.kind === 'success' && result.range) {
                 return this.client.protocol2CodeConverter.asRange(result.range);
             }
@@ -918,7 +947,7 @@ export class Session implements vscode.Disposable {
 
     /** Text of an `ark:` virtual document (e.g. a function defined at the console). */
     virtualDocument(uri: vscode.Uri): Promise<string> {
-        return this.client.sendRequest<string>('ark/internal/virtualDocument', {
+        return this.client.sendRequest(VirtualDocumentRequest, {
             path: uri.path.replace(/^\//, ''),
         });
     }
@@ -1002,7 +1031,7 @@ export class Session implements vscode.Disposable {
         }
         // Nothing will answer these now; don't leave them waiting for their timeouts.
         const gone = new Error('The R session ended');
-        for (const pending of [...this.pendingRpcs.values(), ...this.pendingRenders.values(), ...this.pendingHelp.values()]) {
+        for (const pending of [...this.pending.values()]) {
             pending.reject(gone);
         }
         this.disposables.forEach((d) => d.dispose());
