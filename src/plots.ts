@@ -1,6 +1,6 @@
-import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 import { FrameOrigins, iframeCsp } from './htmlServer';
+import { IframePanel, TOOLBAR_CSS, webviewNonce } from './webview';
 
 export interface PlotImage {
     data: string;
@@ -23,6 +23,11 @@ interface PlotEntry {
     /** Stops serving the interactive plot's files, once the plot is removed. */
     release?: () => void;
 }
+
+/** What the Plots page posts. */
+type PlotsMessage =
+    | { type: 'ready' | 'prev' | 'next' | 'remove' | 'clear' | 'save' }
+    | { type: 'resize'; width?: number; height?: number; ratio?: number };
 
 interface Viewport {
     width: number;
@@ -47,8 +52,17 @@ export function plotTarget(target: vscode.Uri): { uri: vscode.Uri; format: 'png'
 export class PlotsPanel implements vscode.Disposable {
     readonly plots: PlotEntry[] = [];
     index = -1;
-    private panel: vscode.WebviewPanel | undefined;
     private readonly frames = new FrameOrigins();
+    private readonly panel = new IframePanel<PlotsMessage>({
+        viewType: 'betteR.plots',
+        title: 'R Plots',
+        html: () => this.html(),
+        onMessage: (msg) => this.onMessage(msg),
+        // A hidden pane may have changed size; ask it, since its own resize
+        // reports can be held up while the window is in the background.
+        onDidBecomeVisible: (panel) => void panel.webview.postMessage({ type: 'measure' }),
+        onDidDispose: () => (this.viewport = undefined),
+    });
     private viewport: Viewport | undefined;
     private renderSeq = 0;
     private htmlSeq = 0;
@@ -60,7 +74,7 @@ export class PlotsPanel implements vscode.Disposable {
     }
 
     get isVisible(): boolean {
-        return !!this.panel?.visible;
+        return this.panel.isVisible;
     }
 
     onOpen(commId: string, preRender: PlotImage | undefined): void {
@@ -73,9 +87,9 @@ export class PlotsPanel implements vscode.Disposable {
     /** An interactive plot: a live page rather than an image. `release` runs when the plot is removed. */
     onHtml(url: string, title: string, release: () => void): void {
         this.plots.push({ commId: `html-${++this.htmlSeq}`, html: { url, title }, release });
-        if (this.frames.add(url) && this.panel) {
+        if (this.frames.add(url)) {
             // The page reloads under the new policy and reports ready again.
-            this.panel.webview.html = this.html();
+            this.panel.reload();
         }
         this.index = this.plots.length - 1;
         this.show();
@@ -154,34 +168,10 @@ export class PlotsPanel implements vscode.Disposable {
     }
 
     show(): void {
-        if (this.panel) {
-            if (!this.panel.visible) {
-                this.panel.reveal(undefined, true);
-            }
-            return;
-        }
-        this.panel = vscode.window.createWebviewPanel(
-            'betteR.plots',
-            'R Plots',
-            { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
-            { enableScripts: true, localResourceRoots: [], retainContextWhenHidden: true },
-        );
-        this.panel.webview.html = this.html();
-        this.panel.webview.onDidReceiveMessage((msg) => this.onMessage(msg));
-        // A hidden pane may have changed size; ask it, since its own resize
-        // reports can be held up while the window is in the background.
-        this.panel.onDidChangeViewState(({ webviewPanel }) => {
-            if (webviewPanel.visible) {
-                void webviewPanel.webview.postMessage({ type: 'measure' });
-            }
-        });
-        this.panel.onDidDispose(() => {
-            this.panel = undefined;
-            this.viewport = undefined;
-        });
+        this.panel.show();
     }
 
-    private onMessage(msg: { type: string; width?: number; height?: number; ratio?: number }): void {
+    private onMessage(msg: PlotsMessage): void {
         switch (msg.type) {
             case 'ready':
                 this.post();
@@ -237,7 +227,7 @@ export class PlotsPanel implements vscode.Disposable {
 
     private post(): void {
         const entry = this.current;
-        void this.panel?.webview.postMessage({
+        this.panel.post({
             type: 'plot',
             src: entry?.image ? `data:${entry.image.mime_type};base64,${entry.image.data}` : undefined,
             html: entry?.html?.url,
@@ -274,17 +264,12 @@ export class PlotsPanel implements vscode.Disposable {
     }
 
     private html(): string {
-        const nonce = crypto.randomBytes(16).toString('base64');
+        const nonce = webviewNonce();
         return `<!DOCTYPE html>
 <html><head><meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="${iframeCsp(nonce, this.frames)}">
 <style>
-  html, body { height: 100%; margin: 0; overflow: hidden; color: var(--vscode-foreground); font-family: var(--vscode-font-family); }
-  body { display: flex; flex-direction: column; }
-  .bar { display: flex; gap: 4px; align-items: center; padding: 4px 6px; border-bottom: 1px solid var(--vscode-panel-border); }
-  button { background: none; color: inherit; border: 1px solid transparent; border-radius: 3px; padding: 2px 8px; cursor: pointer; }
-  button:hover:not(:disabled) { background: var(--vscode-toolbar-hoverBackground); }
-  button:disabled { opacity: .4; cursor: default; }
+  ${TOOLBAR_CSS}
   #count { margin: 0 6px; opacity: .8; font-variant-numeric: tabular-nums; }
   .spacer { flex: 1; }
   #view { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; }
@@ -350,6 +335,6 @@ export class PlotsPanel implements vscode.Disposable {
     }
 
     dispose(): void {
-        this.panel?.dispose();
+        this.panel.dispose();
     }
 }

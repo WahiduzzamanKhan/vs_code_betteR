@@ -194,9 +194,10 @@ class Provider implements vscode.TreeDataProvider<EnvNode> {
     readonly onDidChangeTreeData = this.changes.event;
 
     constructor(
-        private readonly roots: () => EnvNode[] | Promise<EnvNode[]>,
-        private readonly children: (node: EnvNode) => Promise<EnvNode[]>,
         private readonly item: (node: EnvNode) => vscode.TreeItem,
+        private readonly roots: () => EnvNode[] | Promise<EnvNode[]>,
+        /** Without it, nodes have no children. */
+        private readonly children: (node: EnvNode) => Promise<EnvNode[]> = async () => [],
     ) {}
 
     refresh(): void {
@@ -262,12 +263,14 @@ export class EnvironmentExplorer implements vscode.Disposable {
     private readonly disposables: vscode.Disposable[] = [];
 
     constructor(private readonly output: vscode.LogOutputChannel) {
+        const item = (node: EnvNode) => this.treeItem(node);
         this.environment = new Provider(
+            item,
             () => this.environmentRoots(),
             (node) => this.inspect(node),
-            (node) => this.treeItem(node),
         );
         this.searchPath = new Provider(
+            item,
             () =>
                 (this.state?.search ?? []).map((name, i) => ({
                     type: 'search',
@@ -276,26 +279,17 @@ export class EnvironmentExplorer implements vscode.Disposable {
                     pos: i + 1,
                 })),
             (node) => this.searchChildren(node),
-            (node) => this.treeItem(node),
         );
-        this.namespaces = new Provider(
-            () => {
-                const attached = new Set(this.state?.search ?? []);
-                return (this.state?.namespaces ?? []).map((name, i) => ({
-                    type: 'namespace',
-                    name,
-                    version: this.state!.namespaceVersions[i] ?? '',
-                    attached: attached.has(`package:${name}`),
-                }));
-            },
-            async () => [],
-            (node) => this.treeItem(node),
-        );
-        this.info = new Provider(
-            () => this.infoRoots(),
-            async () => [],
-            (node) => this.treeItem(node),
-        );
+        this.namespaces = new Provider(item, () => {
+            const attached = new Set(this.state?.search ?? []);
+            return (this.state?.namespaces ?? []).map((name, i) => ({
+                type: 'namespace',
+                name,
+                version: this.state!.namespaceVersions[i] ?? '',
+                attached: attached.has(`package:${name}`),
+            }));
+        });
+        this.info = new Provider(item, () => this.infoRoots());
         this.views = [
             vscode.window.createTreeView('betteR.environment', { treeDataProvider: this.environment, showCollapseAll: true, canSelectMany: true }),
             vscode.window.createTreeView('betteR.searchPath', { treeDataProvider: this.searchPath, showCollapseAll: true }),

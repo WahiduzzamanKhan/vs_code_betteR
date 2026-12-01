@@ -1,5 +1,5 @@
-import * as crypto from 'crypto';
 import * as vscode from 'vscode';
+import { createWebviewPanel, webviewNonce } from './webview';
 
 /** The console's link to ark's data explorer comms. */
 export interface DataExplorerHost {
@@ -85,6 +85,20 @@ const GLOBAL_SEARCH_ID = 'betteR-global-search';
  * any sort or filter behind blocks already scrolled past.
  */
 const MAX_FETCHES = 4;
+
+/** What the grid page posts. */
+type GridMessage =
+    | { type: 'ready' }
+    | { type: 'fetch'; gen: number; key: string; rows: [number, number]; cols: [number, number] }
+    | { type: 'fetchLabels'; gen: number; block: number; rows: [number, number] }
+    | { type: 'visible'; gen: number; ids: string[] }
+    | { type: 'sort'; keys: SortKey[] }
+    | { type: 'toggleSort'; column: number; multi?: boolean }
+    | { type: 'addFilter'; spec: FilterSpec }
+    | { type: 'removeFilter'; id: string }
+    | { type: 'search'; term: string }
+    | { type: 'copy'; range: CellRange; format: 'tsv' | 'csv' }
+    | { type: 'rendered'; render: DataExplorerPanel['lastRender'] };
 
 /** A block of values or row labels the grid asked for, waiting for its turn. */
 interface FetchRequest {
@@ -196,14 +210,9 @@ export class DataExplorerPanel {
         public title: string,
         private readonly onDispose: (panel: DataExplorerPanel) => void,
     ) {
-        this.panel = vscode.window.createWebviewPanel(
-            'betteR.dataExplorer',
-            title,
-            { viewColumn: vscode.ViewColumn.Active, preserveFocus: true },
-            { enableScripts: true, localResourceRoots: [], retainContextWhenHidden: true },
-        );
+        this.panel = createWebviewPanel('betteR.dataExplorer', title, vscode.ViewColumn.Active);
         this.panel.webview.html = html(process.env.BETTER_TEST_RENDER_REPORTS === '1');
-        this.panel.webview.onDidReceiveMessage((msg) => void this.onMessage(msg));
+        this.panel.webview.onDidReceiveMessage((msg: GridMessage) => void this.onMessage(msg));
         this.panel.onDidDispose(() => this.dispose());
     }
 
@@ -520,17 +529,15 @@ export class DataExplorerPanel {
         }
     }
 
-    // The grid's messages are untyped JSON from the webview; each case narrows its own fields.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    private async onMessage(msg: { type: string; [key: string]: any }): Promise<void> {
+    private async onMessage(msg: GridMessage): Promise<void> {
         try {
             switch (msg.type) {
                 case 'ready':
                     await this.load();
                     break;
                 case 'fetch': {
-                    const [r0, r1] = msg.rows as [number, number];
-                    const [c0, c1] = msg.cols as [number, number];
+                    const [r0, r1] = msg.rows;
+                    const [c0, c1] = msg.cols;
                     const { gen, key } = msg;
                     this.fetch({
                         id: 'd' + key,
@@ -541,7 +548,7 @@ export class DataExplorerPanel {
                     break;
                 }
                 case 'fetchLabels': {
-                    const [r0, r1] = msg.rows as [number, number];
+                    const [r0, r1] = msg.rows;
                     const { gen, block } = msg;
                     this.fetch({
                         id: 'l' + block,
@@ -556,7 +563,7 @@ export class DataExplorerPanel {
                     if (msg.gen !== this.gen) {
                         break;
                     }
-                    const wanted = new Set(msg.ids as string[]);
+                    const wanted = new Set(msg.ids);
                     const dropped = this.fetchQueue.filter((f) => !wanted.has(f.id)).map((f) => f.id);
                     if (dropped.length) {
                         this.fetchQueue = this.fetchQueue.filter((f) => wanted.has(f.id));
@@ -686,7 +693,7 @@ export class DataExplorers implements vscode.Disposable {
 
 /** `reportRenders`: post what the grid drew after each render (tests only; see `BETTER_TEST_RENDER_REPORTS`). */
 function html(reportRenders: boolean): string {
-    const nonce = crypto.randomBytes(16).toString('base64');
+    const nonce = webviewNonce();
     return `<!DOCTYPE html>
 <html><head><meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
