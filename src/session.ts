@@ -208,6 +208,14 @@ const STDERR_TAIL_CHARS = 4000;
  */
 const REQUEST_GRACE_MS = 3_000;
 
+/**
+ * A request that failed because R was busy: the console dropped it at its
+ * deadline, or never answered in time. It may succeed once R is idle.
+ */
+export class RBusyError extends Error {
+    override name = 'RBusyError';
+}
+
 /** A request sent to the console, waiting for its reply. */
 type Pending = { replyType: ReplyMessage['type']; settle: (reply: ReplyMessage) => void; reject: (e: Error) => void };
 
@@ -736,10 +744,12 @@ export class Session implements vscode.Disposable {
             (neverSent) =>
                 neverSent
                     ? new Error(`The R console isn't open, so \`${method}\` was not run`)
-                    : new Error(`R did not answer \`${method}\` in time (busy?). It may still run when R is idle.`),
+                    : new RBusyError(`R did not answer \`${method}\` in time (busy?). It may still run when R is idle.`),
             (reply) => {
                 if (reply.error) {
-                    throw new Error(reply.error.message ?? 'R request failed');
+                    const message = reply.error.message ?? 'R request failed';
+                    // The console's answer to a request it dropped at the deadline (plots.rs, `expired_reply`).
+                    throw message.startsWith('R stayed busy') ? new RBusyError(message) : new Error(message);
                 }
                 return reply.result as T;
             },

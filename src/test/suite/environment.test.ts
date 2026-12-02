@@ -138,12 +138,27 @@ suite('betteR environment explorer: the live session in the side bar', () => {
         const started = Date.now();
         await assert.rejects(
             session.commRpc('ui', 'evaluate_code', { code: 'assign("late_request", TRUE, envir = globalenv())' }, 1_000),
-            // The console's own answer, not the extension's backstop ("may still run").
-            /stayed busy, so `evaluate_code` was not run/,
+            // The console's own answer, not the extension's backstop ("may still run"),
+            // and marked as R being busy, which the explorer waits out.
+            (err: Error) => err.name === 'RBusyError' && /stayed busy, so `evaluate_code` was not run/.test(err.message),
         );
         assert.ok(Date.now() - started < 3_000, `answered at the deadline, not when R was idle (${Date.now() - started} ms)`);
         // Answered once the sleep is over, after anything still queued.
         assert.strictEqual(await session.evaluate('exists("late_request")'), false);
+    });
+
+    test('the views show R is busy while their request waits for it, and stop once it answers', async () => {
+        await explorer.refreshState();
+        assert.ok(!explorer.busy, 'idle before');
+        session.execute('Sys.sleep(3)');
+        // Let the console hand the sleep to R first.
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const refreshed = explorer.refreshState(true);
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        assert.ok(explorer.busy, 'busy while R sleeps');
+        await refreshed;
+        assert.ok(!explorer.busy, 'not busy once R answered');
+        assert.ok(explorer.state, 'the state was read');
     });
 
     test('removing an object updates the view at once, without running anything', async function () {
