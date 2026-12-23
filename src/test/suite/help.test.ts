@@ -1,23 +1,8 @@
 import * as assert from 'assert';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import type { BetteRApi } from '../../extension';
 import type { Session } from '../../session';
-
-const workspace = () => vscode.workspace.workspaceFolders![0].uri.fsPath;
-
-async function waitFor<T>(what: string, probe: () => T | Promise<T>, ok: (v: T) => boolean, ms = 30_000): Promise<T> {
-    const deadline = Date.now() + ms;
-    let last: T | undefined;
-    while (Date.now() < deadline) {
-        last = await probe();
-        if (ok(last)) {
-            return last;
-        }
-        await new Promise((r) => setTimeout(r, 200));
-    }
-    assert.fail(`timed out waiting for ${what}; last value: ${JSON.stringify(last)?.slice(0, 300)}`);
-}
+import { activateSession, waitFor, workspace } from './helpers';
 
 suite('betteR help: R documentation in an R Help panel', () => {
     let session: Session;
@@ -25,8 +10,7 @@ suite('betteR help: R documentation in an R Help panel', () => {
     suiteSetup(async () => {
         const doc = await vscode.workspace.openTextDocument(path.join(workspace(), 'analysis.R'));
         await vscode.window.showTextDocument(doc);
-        const ext = vscode.extensions.getExtension<BetteRApi>('better.better-vscode')!;
-        session = await (await ext.activate()).ready();
+        session = await activateSession();
     });
 
     test('?topic typed in the console opens the help page in VS Code', async () => {
@@ -48,6 +32,16 @@ suite('betteR help: R documentation in an R Help panel', () => {
         assert.match(head, /html\.betteR-themed body/, 'theme styles come before R.css');
         assert.ok(head.includes(`--vscode-editor-background: ${background};`), 'theme colors are inlined');
         assert.match(head, /classList\.add\("betteR-themed"\)/);
+    });
+
+    test('help pages carry find, copy, paste and a context menu', async () => {
+        // The page is a cross-origin iframe, out of reach of VS Code's own find and copy.
+        const html = await (await fetch(session.help.current!)).text();
+        assert.match(html, /"betteR-find"/, 'page answers the find bar');
+        assert.match(html, /"betteR-copy"/, 'page sends its selection to copy');
+        assert.match(html, /::highlight\(betteR-find\)/, 'matches are highlighted');
+        assert.match(html, /"betteR-paste"/, 'page asks the panel for the clipboard');
+        assert.match(html, /addEventListener\("contextmenu"/, 'page has its own context menu');
     });
 
     test('Back and Forward move through help history', async () => {
@@ -78,5 +72,25 @@ suite('betteR help: R documentation in an R Help panel', () => {
 
         const unknown = await vscode.workspace.openTextDocument({ language: 'r', content: 'not_a_function_xyz(1)\n' });
         assert.strictEqual(await session.helpAt(unknown, new vscode.Position(0, 3)), undefined);
+    });
+
+    test('F1 on whitespace says there is no symbol, not the whole file', async () => {
+        const doc = await vscode.workspace.openTextDocument({ language: 'r', content: 'x <- 1 + 2\n' });
+        const editor = await vscode.window.showTextDocument(doc);
+        editor.selection = new vscode.Selection(0, 2, 0, 2); // between the space and "<-"
+
+        const shown: string[] = [];
+        const info = vscode.window.showInformationMessage;
+        (vscode.window as { showInformationMessage: unknown }).showInformationMessage = async (message: string) => {
+            shown.push(message);
+            return undefined;
+        };
+        try {
+            await vscode.commands.executeCommand('betteR.helpAtCursor');
+            await waitFor('the no-symbol message', () => shown, (m) => m.length > 0);
+        } finally {
+            (vscode.window as { showInformationMessage: unknown }).showInformationMessage = info;
+        }
+        assert.deepStrictEqual(shown, ['No R symbol at the cursor.']);
     });
 });

@@ -34,16 +34,7 @@ jobs:
       - run: npm run package
 
       - name: Check the VSIX
-        run: |
-          unzip -l better-vscode.vsix > contents.txt
-          for f in extension/package.json extension/out/extension.js extension/out/session.js \
-                   extension/node_modules/vscode-languageclient/package.json; do
-            grep -q " $f\$" contents.txt || { echo "::error::$f is missing from the VSIX"; exit 1; }
-          done
-          if grep -qE ' extension/(src|out/test|test-fixtures|\.github)/' contents.txt; then
-            echo "::error::The VSIX contains development files"; exit 1
-          fi
-          tail -1 contents.txt
+        run: scripts/check-vsix.sh
 
       - name: Create the GitHub Release
         env:
@@ -51,5 +42,17 @@ jobs:
         run: |
           prerelease=
           case "$GITHUB_REF_NAME" in *-*) prerelease=--prerelease ;; esac
+          version="${GITHUB_REF_NAME#v}"
+          notes_args=(--generate-notes)
+          if [ -f CHANGELOG.md ]; then
+            awk -v ver="$version" '
+              $0 ~ "^## \\[" ver "\\]" { found = 1; next }
+              found && /^## \[/ { exit }
+              found { print }
+            ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+            if [ -s "$RUNNER_TEMP/release-notes.md" ]; then
+              notes_args=(--notes-file "$RUNNER_TEMP/release-notes.md")
+            fi
+          fi
           gh release create "$GITHUB_REF_NAME" better-vscode.vsix \
-            --verify-tag --title "$GITHUB_REF_NAME" --generate-notes $prerelease
+            --verify-tag --title "$GITHUB_REF_NAME" "${notes_args[@]}" $prerelease

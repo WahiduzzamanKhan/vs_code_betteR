@@ -6,6 +6,8 @@ out/test/**
 **/*.map
 test-fixtures/**
 docs/**
+scripts/**
 tsconfig.json
+lint/**
 .gitignore
 .github/**

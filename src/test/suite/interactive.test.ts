@@ -2,23 +2,8 @@ import * as assert from 'assert';
 import * as http from 'http';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import type { BetteRApi } from '../../extension';
 import type { Session } from '../../session';
-
-const workspace = () => vscode.workspace.workspaceFolders![0].uri.fsPath;
-
-async function waitFor<T>(what: string, probe: () => T | Promise<T>, ok: (v: T) => boolean, ms = 30_000): Promise<T> {
-    const deadline = Date.now() + ms;
-    let last: T | undefined;
-    while (Date.now() < deadline) {
-        last = await probe();
-        if (ok(last)) {
-            return last;
-        }
-        await new Promise((r) => setTimeout(r, 200));
-    }
-    assert.fail(`timed out waiting for ${what}; last value: ${JSON.stringify(last)?.slice(0, 300)}`);
-}
+import { activateSession, waitFor, workspace } from './helpers';
 
 /**
  * R code writing an interactive page to R's tempdir, laid out like an
@@ -34,16 +19,16 @@ function writeWidget(name: string, tag: string): string {
     ].join('\n');
 }
 
-const pinged = (session: Session, tag: string) => () => session.htmlServer.requests.some((r) => r.endsWith(`/ping-${tag}`));
-
 suite('betteR interactive output: htmlwidgets, viewer and web apps', () => {
     let session: Session;
+    const served: string[] = [];
+    const pinged = (tag: string) => () => served.some((r) => r.endsWith(`/ping-${tag}`));
 
     suiteSetup(async () => {
         const doc = await vscode.workspace.openTextDocument(path.join(workspace(), 'analysis.R'));
         await vscode.window.showTextDocument(doc);
-        const ext = vscode.extensions.getExtension<BetteRApi>('better.better-vscode')!;
-        session = await (await ext.activate()).ready();
+        session = await activateSession();
+        session.htmlServer.onDidServe((p) => served.push(p));
     });
 
     test('a plot-like htmlwidget (plotly, leaflet, ...) runs live in the R Plots history', async () => {
@@ -56,9 +41,9 @@ suite('betteR interactive output: htmlwidgets, viewer and web apps', () => {
         await waitFor('interactive plot in history', () => session.plots.plots.length, (n) => n === before + 1);
         const entry = session.plots.current!;
         assert.ok(entry.html, 'entry is a live page, not an image');
-        assert.strictEqual(entry.html!.title, 'plotly');
+        assert.strictEqual(entry.html.title, 'plotly');
         assert.ok(session.plots.isVisible);
-        await waitFor('widget JavaScript to run in the pane', pinged(session, 'plot'), (ok) => ok);
+        await waitFor('widget JavaScript to run in the pane', pinged('plot'), (ok) => ok);
 
         // It sits in the same history as static plots and can be removed.
         session.plots.removeCurrent();
@@ -70,7 +55,7 @@ suite('betteR interactive output: htmlwidgets, viewer and web apps', () => {
         session.execute('getOption("viewer")(file.path(wdir, "index.html"))');
         await waitFor('R Viewer to show the page', () => session.viewer.url, (u) => !!u && u.endsWith('/index.html'));
         assert.ok(session.viewer.isVisible);
-        await waitFor('page JavaScript to run in the Viewer', pinged(session, 'viewer'), (ok) => ok);
+        await waitFor('page JavaScript to run in the Viewer', pinged('viewer'), (ok) => ok);
     });
 
     test('a local web app (e.g. Shiny via browseURL) opens in the R Viewer', async () => {

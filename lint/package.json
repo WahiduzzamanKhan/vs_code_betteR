@@ -1,0 +1,11 @@
+{
+  "name": "better-vscode-lint",
+  "private": true,
+  "description": "ESLint for the extension. Kept apart from the root install: typescript-eslint doesn't support the TypeScript 7 the extension compiles with, so this one uses TypeScript 6 (side by side).",
+  "type": "module",
+  "devDependencies": {
+    "eslint": "^10.16.0",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.74.0"
+  }
+}

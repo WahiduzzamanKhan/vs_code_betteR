@@ -12,9 +12,12 @@ import * as fs from 'fs';
  *
  * Whenever `PROTOCOL` changes, raise `MIN_CONSOLE_VERSION` to the first
  * console release that speaks it, and bump the console's `PROTOCOL` to match.
+ * Raise it too when the extension starts passing a flag older consoles reject:
+ * 0.3.0 is the first console with `--set`, which the extension passes for
+ * every `betteR.console.*` setting the user has set.
  */
 export const PROTOCOL = 1;
-export const MIN_CONSOLE_VERSION = '0.2.0';
+export const MIN_CONSOLE_VERSION = '0.3.0';
 
 /**
  * The console has to be installed (`install`) or updated (`update`) before a
@@ -25,6 +28,16 @@ export class ConsoleNeeded extends Error {
     constructor(
         message: string,
         readonly kind: 'install' | 'update',
+    ) {
+        super(message);
+    }
+}
+
+/** A `betteR.*` setting that names a file which doesn't exist. The message offers *Open Settings*. */
+export class SettingProblem extends Error {
+    constructor(
+        message: string,
+        readonly setting: string,
     ) {
         super(message);
     }
@@ -50,12 +63,18 @@ function atLeast(v: Version, min: Version): boolean {
     return true;
 }
 
+/** The version in `better --version` output (`better 0.2.0`), or `undefined`. */
+function consoleVersion(versionOutput: string): string | undefined {
+    const version = /^better\s+(\S+)/m.exec(versionOutput.trim())?.[1];
+    return version && parseVersion(version) ? version : undefined;
+}
+
 /**
  * Why the console that printed `versionOutput` can't be used, or `undefined`
  * if it can, or if its version can't be read (an unknown build isn't refused).
  */
 export function consoleVersionProblem(versionOutput: string, consolePath: string): string | undefined {
-    const version = /^better\s+(\S+)/m.exec(versionOutput.trim())?.[1];
+    const version = consoleVersion(versionOutput);
     const parsed = version ? parseVersion(version) : undefined;
     const min = parseVersion(MIN_CONSOLE_VERSION)!;
     if (!parsed || atLeast(parsed, min)) {
@@ -110,20 +129,24 @@ export async function checkConsoleVersion(consolePath: string, log: (line: strin
     }
     let output = checked.get(key);
     if (output === undefined) {
-        output = await new Promise<string>((resolve) =>
+        const result = await new Promise<string | undefined>((resolve) =>
             cp.execFile(consolePath, ['--version'], { timeout: 10_000, windowsHide: true }, (err, stdout) => {
                 if (err) {
                     log(`Could not read the console's version (${consolePath} --version): ${err.message}`);
                 }
-                resolve(err ? '' : stdout);
+                resolve(err ? undefined : stdout);
             }),
         );
+        if (result === undefined) {
+            // A timeout (a first-run Gatekeeper scan) or an error isn't an
+            // answer: don't cache it, so the next start asks again.
+            return;
+        }
+        output = result;
         checked.set(key, output);
-        if (output) {
-            log(`Console: ${output.trim()} (${consolePath})`);
-            if (!parseVersion(output)) {
-                log('Unexpected `--version` output; not checking the console version.');
-            }
+        log(`Console: ${output.trim()} (${consolePath})`);
+        if (!consoleVersion(output)) {
+            log('Unexpected `--version` output; not checking the console version.');
         }
     }
     const problem = consoleVersionProblem(output, consolePath);

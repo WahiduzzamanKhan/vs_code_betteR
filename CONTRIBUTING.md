@@ -13,6 +13,7 @@
 - Every feature or issue gets its own branch from `develop`, for example `feature/plot-zoom` or `fix/help-panel-links`. Open a pull request against `develop`. Pull requests target `main` by default, so change the base branch.
 - `main` only holds released code. The README on `main` describes the version people install.
 - Commits follow [Conventional Commits](https://www.conventionalcommits.org). A squash merge's commit message is the pull request title, so write the title in that format too.
+- CI runs on every pull request and on pushes to `main`, `develop`, `release/**` and `hotfix/**`. The extension's CI builds the console from the betteR branch with the same name, else from the pull request's base branch, else from `main`. A change that needs both repos uses the same branch name in each, and the console's pull request is merged first.
 
 ```mermaid
 gitGraph
@@ -39,7 +40,7 @@ gitGraph
 
 ## Releasing
 
-The console ([betteR](https://github.com/WahiduzzamanKhan/betteR)) and the VS Code extension ([vs_code_betteR](https://github.com/WahiduzzamanKhan/vs_code_betteR)) are released together, with the same version number. Do each step in both repos, console first.
+The console ([betteR](https://github.com/WahiduzzamanKhan/betteR)) and the VS Code extension ([vs_code_betteR](https://github.com/WahiduzzamanKhan/vs_code_betteR)) are released together: `major.minor` is the same in both, and patch versions may differ (a hotfix bumps the patch version in one repo only). The extension installs the newest console of its own minor line. Do each step in both repos, console first.
 
 1. Cut `release/x.y.z` from `develop`.
 2. Set the version to `x.y.z-rc.1` (`package.json` here, `Cargo.toml` in the console), commit and push the tag `vx.y.z-rc.1`. If the release needs the new console, also raise `MIN_CONSOLE_VERSION` in `src/compat.ts`. Tags with `-rc` are published as GitHub pre-releases, so `releases/latest` doesn't pick them up.
