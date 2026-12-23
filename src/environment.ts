@@ -1,6 +1,6 @@
 import * as cp from 'child_process';
 import * as vscode from 'vscode';
-import type { Session } from './session';
+import { RBusyError, type Session } from './session';
 
 /**
  * Whether an object named `name` matches the Environment view's filter:
@@ -128,6 +128,12 @@ const HIDDEN_CODE = `local({
 /** The most children ark returns when it inspects an object. */
 const INSPECT_LIMIT = 1000;
 
+/** The explorer's views, in the order of `EnvironmentExplorer.views`. */
+const VIEW_IDS = ['betteR.environment', 'betteR.searchPath', 'betteR.namespaces', 'betteR.sessionInfo'] as const;
+
+/** How long R has to keep the views waiting before they show it's busy, so a quick refresh doesn't flicker. */
+const BUSY_DELAY_MS = 300;
+
 const KIND_ICONS: Record<string, string> = {
     boolean: 'symbol-boolean',
     bytes: 'file-binary',
@@ -249,6 +255,15 @@ export class EnvironmentExplorer implements vscode.Disposable {
     private rerun = false;
     private rerunAll = false;
     private memoryRead: Promise<void> | undefined;
+    /** Requests to R from these views that haven't been answered. */
+    private inFlight = 0;
+    /** A request failed because R was busy, and R hasn't been asked again since. */
+    private waitingForR = false;
+    /** Counts sessions, so requests to an old one don't count towards the new one's busy state. */
+    private sessionGeneration = 0;
+    private busyTimer: NodeJS.Timeout | undefined;
+    /** Ends the views' progress bars; set while they show. */
+    private endBusy: (() => void) | undefined;
     /**
      * Names removed with `delete` that ark hasn't reported gone yet. `variables`
      * keeps them, as ark's updates are diffs against its own list; they're only
@@ -291,10 +306,10 @@ export class EnvironmentExplorer implements vscode.Disposable {
         });
         this.info = new Provider(item, () => this.infoRoots());
         this.views = [
-            vscode.window.createTreeView('betteR.environment', { treeDataProvider: this.environment, showCollapseAll: true, canSelectMany: true }),
-            vscode.window.createTreeView('betteR.searchPath', { treeDataProvider: this.searchPath, showCollapseAll: true }),
-            vscode.window.createTreeView('betteR.namespaces', { treeDataProvider: this.namespaces }),
-            vscode.window.createTreeView('betteR.sessionInfo', { treeDataProvider: this.info }),
+            vscode.window.createTreeView(VIEW_IDS[0], { treeDataProvider: this.environment, showCollapseAll: true, canSelectMany: true }),
+            vscode.window.createTreeView(VIEW_IDS[1], { treeDataProvider: this.searchPath, showCollapseAll: true }),
+            vscode.window.createTreeView(VIEW_IDS[2], { treeDataProvider: this.namespaces }),
+            vscode.window.createTreeView(VIEW_IDS[3], { treeDataProvider: this.info }),
         ];
         for (const view of this.views) {
             this.disposables.push(
@@ -319,6 +334,10 @@ export class EnvironmentExplorer implements vscode.Disposable {
     attach(session: Session | undefined): void {
         this.sessionListeners.forEach((d) => d.dispose());
         this.session = session;
+        this.sessionGeneration++;
+        this.inFlight = 0;
+        this.waitingForR = false;
+        this.updateBusy();
         // A refresh that was waiting on the old session is of no use to the new one.
         this.refreshing = undefined;
         this.rerun = false;
@@ -362,6 +381,10 @@ export class EnvironmentExplorer implements vscode.Disposable {
         }
         if (fromArk) {
             this.deleted.clear();
+            // Ark sends this once R is free again: re-read what a busy R couldn't answer.
+            if (this.waitingForR) {
+                this.scheduleStateRefresh(0);
+            }
         }
         let changed = true;
         if (method === 'refresh') {
@@ -402,9 +425,9 @@ export class EnvironmentExplorer implements vscode.Disposable {
         const names = [...this.deleted];
         try {
             const exist = arr(
-                await session.evaluate<boolean[] | boolean>(
+                await this.track(session.evaluate<boolean[] | boolean>(
                     `vapply(c(${names.map(rString).join(', ')}), exists, NA, envir = globalenv(), inherits = FALSE, USE.NAMES = FALSE)`,
-                ),
+                )),
             );
             if (session === this.session) {
                 names.forEach((name, i) => exist[i] && this.deleted.delete(name));
@@ -472,14 +495,14 @@ export class EnvironmentExplorer implements vscode.Disposable {
     private async readState(session: Session, redrawAll: boolean): Promise<void> {
         this.stale = false;
         try {
-            const raw = await session.evaluate<Record<string, unknown>>(STATE_CODE);
+            const raw = await this.track(session.evaluate<Record<string, unknown>>(STATE_CODE));
             // Apart from the state: a hidden object R can't describe mustn't freeze the other views.
             let hidden = this.hidden;
             if (!this.showHidden || this.browsing) {
                 hidden = [];
             } else {
                 try {
-                    hidden = arr(await session.evaluate<HiddenObject[] | HiddenObject>(HIDDEN_CODE));
+                    hidden = arr(await this.track(session.evaluate<HiddenObject[] | HiddenObject>(HIDDEN_CODE)));
                 } catch {
                     this.stale = true;
                 }
@@ -559,7 +582,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
             return;
         }
         try {
-            const list = await session.commRpc<{ variables: RVariable[] }>('variables', 'list');
+            const list = await this.track(session.commRpc<{ variables: RVariable[] }>('variables', 'list'));
             if (session === this.session) {
                 this.onVariablesEvent('refresh', list, false);
             }
@@ -618,7 +641,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
         if (node.type !== 'var' || !this.session) {
             return;
         }
-        await this.session.commRpc('variables', 'view', { path: node.path });
+        await this.track(this.session.commRpc('variables', 'view', { path: node.path }));
     }
 
     async remove(nodes: EnvNode[]): Promise<void> {
@@ -631,7 +654,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
         if (choice !== 'Remove') {
             return;
         }
-        await this.session.commRpc('variables', 'delete', { names });
+        await this.track(this.session.commRpc('variables', 'delete', { names }));
         for (const name of names) {
             this.deleted.add(name);
         }
@@ -653,7 +676,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
         if (choice !== 'Clear') {
             return;
         }
-        await this.session.commRpc('variables', 'clear', { include_hidden_objects: includeHidden });
+        await this.track(this.session.commRpc('variables', 'clear', { include_hidden_objects: includeHidden }));
         await this.refresh();
     }
 
@@ -696,9 +719,9 @@ export class EnvironmentExplorer implements vscode.Disposable {
             return [];
         }
         try {
-            const reply = await this.session.commRpc<{ children: RVariable[]; length: number }>('variables', 'inspect', {
-                path: node.path,
-            });
+            const reply = await this.track(
+                this.session.commRpc<{ children: RVariable[]; length: number }>('variables', 'inspect', { path: node.path }),
+            );
             const children = arr(reply.children);
             const nodes: EnvNode[] = children.map((variable) => ({
                 type: 'var',
@@ -723,7 +746,7 @@ export class EnvironmentExplorer implements vscode.Disposable {
         }
         try {
             const names = arr(
-                await this.session.evaluate<string[] | string>(`ls(as.environment(${node.pos}), sorted = TRUE)`),
+                await this.track(this.session.evaluate<string[] | string>(`ls(as.environment(${node.pos}), sorted = TRUE)`)),
             );
             return names.map((name) => ({ type: 'object', env: node.name, pos: node.pos, name }));
         } catch (err) {
@@ -817,6 +840,58 @@ export class EnvironmentExplorer implements vscode.Disposable {
         }
     }
 
+    /** Whether the views are waiting for R: a request is unanswered, or R was too busy for the last one. */
+    get busy(): boolean {
+        return !!this.session && (this.inFlight > 0 || this.waitingForR);
+    }
+
+    /** Counts `request` as one the views wait for until it settles; a busy R's refusal keeps them waiting. */
+    private track<T>(request: Promise<T>): Promise<T> {
+        const generation = this.sessionGeneration;
+        this.inFlight++;
+        this.waitingForR = false;
+        this.updateBusy();
+        const settle = (busyFailure: boolean) => {
+            if (generation !== this.sessionGeneration) {
+                return;
+            }
+            this.inFlight--;
+            if (busyFailure) {
+                this.waitingForR = true;
+            }
+            this.updateBusy();
+        };
+        request.then(
+            () => settle(false),
+            (err: unknown) => settle(err instanceof RBusyError),
+        );
+        return request;
+    }
+
+    /** Shows a progress bar on the views while R keeps them waiting longer than `BUSY_DELAY_MS`. */
+    private updateBusy(): void {
+        if (!this.busy) {
+            clearTimeout(this.busyTimer);
+            this.busyTimer = undefined;
+            this.endBusy?.();
+            this.endBusy = undefined;
+            return;
+        }
+        if (this.endBusy || this.busyTimer) {
+            return;
+        }
+        this.busyTimer = setTimeout(() => {
+            this.busyTimer = undefined;
+            if (!this.busy) {
+                return;
+            }
+            const done = new Promise<void>((resolve) => (this.endBusy = resolve));
+            for (const id of VIEW_IDS) {
+                void vscode.window.withProgress({ location: { viewId: id } }, () => done);
+            }
+        }, BUSY_DELAY_MS);
+    }
+
     private updateMessages(): void {
         const [env, search, ns, info] = this.views;
         const waiting = this.session ? 'Waiting for the R console…' : 'The R session is not running.';
@@ -863,6 +938,8 @@ export class EnvironmentExplorer implements vscode.Disposable {
 
     dispose(): void {
         clearTimeout(this.stateTimer);
+        clearTimeout(this.busyTimer);
+        this.endBusy?.();
         this.sessionListeners.forEach((d) => d.dispose());
         this.disposables.forEach((d) => d.dispose());
     }

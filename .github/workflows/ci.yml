@@ -166,7 +166,16 @@ jobs:
           test -n "$version"
           echo "Console $version"
           mkdir -p "$RUNNER_TEMP/oldest-console"
-          gh release download "v$version" --repo WahiduzzamanKhan/betteR \
+          # Between a release branch's first candidate and its release, the
+          # minimum is a version with only candidates: test the newest of those.
+          tag="v$version"
+          if ! gh release view "$tag" --repo WahiduzzamanKhan/betteR >/dev/null 2>&1; then
+            tag=$(gh release list --repo WahiduzzamanKhan/betteR --limit 100 --json tagName --jq '.[].tagName' \
+              | grep -E "^v${version//./\\.}-rc\.[0-9]+$" | sort -V | tail -n 1)
+            test -n "$tag" || { echo "::error::No console release v$version or v$version-rc.N"; exit 1; }
+            echo "No console release v$version yet; using $tag"
+          fi
+          gh release download "$tag" --repo WahiduzzamanKhan/betteR \
             --pattern better-x86_64-unknown-linux-gnu.tar.xz --dir "$RUNNER_TEMP/oldest-console"
           tar -xJf "$RUNNER_TEMP/oldest-console"/better-x86_64-unknown-linux-gnu.tar.xz \
             -C "$RUNNER_TEMP/oldest-console" --strip-components=1

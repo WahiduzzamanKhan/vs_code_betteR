@@ -12,9 +12,12 @@ import * as fs from 'fs';
  *
  * Whenever `PROTOCOL` changes, raise `MIN_CONSOLE_VERSION` to the first
  * console release that speaks it, and bump the console's `PROTOCOL` to match.
+ * Raise it too when the extension starts passing a flag older consoles reject:
+ * 0.3.0 is the first console with `--set`, which the extension passes for
+ * every `betteR.console.*` setting the user has set.
  */
 export const PROTOCOL = 1;
-export const MIN_CONSOLE_VERSION = '0.2.0';
+export const MIN_CONSOLE_VERSION = '0.3.0';
 
 /**
  * The console has to be installed (`install`) or updated (`update`) before a
